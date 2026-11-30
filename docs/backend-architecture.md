@@ -1,0 +1,126 @@
+# 后端框架设计
+
+本阶段定义 FastAPI 后端在课程要求的五层架构中的职责、关键接口和一致性规则。系统按单户、单层、单后端进程设计，以软件模拟器走通建图、布放、控制、查状态和一键场景。数据库采用 SQLite，Vue 3 的 SVG 编辑器与 Babylon.js 视图共用户型与确认状态。需求见[需求规格](requirements.md)，持久化模型见[数据库设计](database-design.md)。
+
+## 五层架构
+
+```mermaid
+flowchart TB
+  subgraph view["展示层"]
+    Vue["Vue 3 · SVG 户型 · Babylon.js 3D"]
+    API["FastAPI REST 路由 · WebSocket 入口"]
+    Vue -->|"同源 HTTP"| API
+  end
+  subgraph policy["策略层"]
+    UseCases["户型与目录用例 · 单控意图 · 场景与温控"]
+  end
+  subgraph control["控制层"]
+    Command["能力校验 · 幂等 · 串行下发 · 超时 · 状态回写"]
+  end
+  subgraph device["设备层"]
+    Adapter["DeviceAdapter · 进程内灯、空调与窗帘模拟器"]
+  end
+  subgraph data["数据层"]
+    Repositories["仓储接口的 SQLite 实现 · 事务"]
+    DB[("SQLite")]
+    Repositories --> DB
+  end
+  Events["应用入口装配的状态事件分发器"]
+  API -->|"调用用例"| UseCases
+  UseCases -->|"DeviceControlPort"| Command
+  Command -->|"DeviceAdapter 协议"| Adapter
+  UseCases -.->|"布局、目录、场景、环境"| Repositories
+  Command -.->|"设备、命令与历史"| Repositories
+  Command -.->|"事务提交后发布"| Events
+  Events -.->|"已确认事件"| API
+  Events -.->|"环境和设备事件"| UseCases
+```
+
+实线是用例和命令调用，虚线是经仓储接口访问数据或经接口传递事件。启动入口注入仓储、控制服务、设备适配器和事件分发器。HTTP 和 WS 入口负责鉴权、参数解析与响应转换。模拟设备接收能力与参数，返回结果或传感值。设备适配器无需访问 SQLite。设备观察值经控制层校验后写回。回传消息属于运行时事件，订阅者经启动入口装配。
+
+| 模块 | 计划目录 | 职责与依赖 |
+| --- | --- | --- |
+| 接入 | `app/api/` | 按认证、户型、目录、设备、场景、环境拆分路由。通过应用用例处理请求。 |
+| 策略与用例 | `app/application/`、`app/policy/` | 维护房间与布局、模板权限、场景条件与动作，计算动态目标温度、运行滞回策略，通过控制接口提交单设备命令。 |
+| 控制 | `app/control/` | 管理 `requestId`、每设备执行顺序、能力校验、等待超时、确认值、状态版本与事件。 |
+| 设备 | `app/devices/` | 定义适配器协议，软件模拟开关、亮度、色温、温度、模式、风速与开合度，并产生在线、离线与反馈。 |
+| 数据 | `app/persistence/` | 实现布局、模板、设备、场景、环境、认证仓储。管理外键、迁移、写入事务与索引。 |
+| 装配与共享类型 | `app/main.py`、`app/domain/` | 应用生命周期、依赖装配、事件分发注册、领域类型和错误码。领域类型服务各层。 |
+
+## HTTP 接口
+
+两仓本地通过前端代理和线上通过同源网关对接 `/api` 与 `/ws`。外部 JSON 使用 camelCase，ID 为稳定字符串。成功响应使用业务对象，列表返回 `{items: [...]}`。错误统一为 `{code, message, details}`，批量验证错误在 `details` 中提供对象或数组下标。
+
+| 方法与路径 | 用途与返回约定 |
+| --- | --- |
+| `POST /api/auth/login` · `GET /api/auth/me` · `POST /api/auth/logout` | 登录签发 HttpOnly 同源会话 Cookie，`me` 返回当前用户和角色，退出撤销会话并返回 204。写操作校验请求来源。 |
+| `GET /api/floors` | 查询当前家庭的楼层 ID，首版返回唯一楼层。空白演示数据允许房间、墙段和物品列表为空。 |
+| `GET /api/floors/{floorId}/layout` | 返回 `{floorId, revision, rooms, walls, items}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
+| `PUT /api/floors/{floorId}/layout` | 管理员提交 `{revision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存，返回保存后的布局。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
+| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`。导入 `{revision, formatVersion:1, items}`，校验 ID、房间、类型、尺寸与坐标后整批追加，返回更新后的布局。 |
+| `GET /api/furniture-types` · `POST /api/furniture-types` · `PUT /api/furniture-types/{typeId}` | 读取目录，管理员新增和更新模板。模板携带示意图、默认尺寸、`configSchema`、`deviceTypeId` 和能力描述。 |
+| `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由管理员注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |
+| `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、类型筛选。设备状态包含 `deviceId, typeId, online, values, version, updatedAt`。 |
+| `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
+| `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
+| `GET /api/scenes` · `PUT /api/scenes/{sceneId}` | 查看回家、离家、睡眠预设。管理员维护启用状态、条件组和有序动作，保留预设类型。新配置应用于新运行。 |
+| `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` | 提交 `{requestId}`，离家可带 `{context: {confirmedEmpty: true}}` 作为本次手动确认。返回 202 和 `{runId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据。 |
+| `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。 |
+| `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。 |
+
+未登录返回 401，权限不足返回 403，目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。
+
+环境输入首版来自模拟器预置数据和管理员注入的演示样本。部署采用同源 Cookie，使用 HttpOnly、SameSite=Lax、生产 HTTPS 下 Secure。会话仅在数据库存摘要，密码存哈希。WS 握手校验会话及 Origin，退出、过期或权限变化后撤销连接授权。
+
+## 实时事件和业务生命周期
+
+WebSocket 路径为 `/ws/state`。消息信封 `{type, data, at}`，时间为 UTC ISO 8601。单对象持久化版本可去除重复或过时快照，租户范围与 HTTP 鉴权一致。
+
+| 类型 | 数据 | 客户端处理 |
+| --- | --- | --- |
+| `device.state` | 设备确认快照，含 `deviceId, online, values, version, updatedAt`。 | 对每个设备应用更新版本。2D、3D、设备列表和控制面板一起更新。 |
+| `device.command` | `requestId, deviceId, status, reason?`。状态为 `pending/running/succeeded/failed/timed_out`。 | 只更新命令进度。确认值通过快照消息更新。 |
+| `scene.run` | `runId, sceneId, status, version, steps`，步骤包含序号、状态和说明。 | 按快照版本更新运行进度。结果保留跳过、部分失败和温控计算依据。 |
+| `env.updated` | 房间环境读数和 `observedAt`。 | 界面按采样时间更新环境值和新鲜度。 |
+
+客户端启动或重连时先订阅并暂存实时事件，再 GET 设备列表和正在查看的运行记录，合并暂存消息。每份快照只覆盖更旧版本。同一个命令进入终态后锁定结果，状态不明时通过 GET 查询。WS 断线期间以 HTTP 快照和状态查询补齐显示。
+
+```mermaid
+sequenceDiagram
+  participant U as Vue 设备面板
+  participant A as FastAPI 路由
+  participant P as 单控用例
+  participant C as 控制服务
+  participant D as 模拟设备
+  participant S as SQLite 仓储
+  participant W as WS 分发
+
+  U->>A: POST 命令，携带 requestId
+  A->>P: 转交认证后的操作请求
+  P->>C: 提交设备控制意图
+  C->>S: 原子登记请求
+  C-->>P: 受理成功
+  P-->>A: 返回受理结果
+  A-->>U: 202，等待设备反馈
+  C->>D: 校验在线与能力后，按设备顺序执行
+  alt 确认成功
+    D-->>C: 确认值
+    C->>S: 一次事务写入终态、设备版本与历史
+    C->>W: device.state + device.command
+  else 离线、失败或超时
+    C->>S: 记录命令终态与原因
+    C->>W: device.command
+  end
+  W-->>U: 反馈进度，按版本更新确认状态
+```
+
+### 保存和恢复
+
+- 户型保存校验房间、墙段和引用，将新版本与全部改动放进同一个短事务。版本冲突保留当前草稿，重新读取线上版本比对。
+- 设备命令按设备串行。后台任务在 SQLite 事务外等待模拟返回，到达期限后记录超时。成功提交确认值、历史和命令终态之后发布事件。
+- 启动时处理遗留的处理中命令和场景。可确认尚未开始的任务按持久记录重新排队。已开始但缺少确认的任务记中断失败，并保留最近确认状态。恢复时客户端用 HTTP 快照校准。
+- 场景复制当次条件与动作配置作为运行依据，顺序调度，独立步骤可在非关键失败后继续。延时在事务外等待。动态温控保存本次目标和计算理由，依据室温采样和 1°C 滞回状态机提交控制意图。离家或有权限的手动温控操作停止会话。
+
+## 第十一周评审核对
+
+用一间客厅和一盏灯检查同一布局、同一设备标识在 2D 与 3D 中的位置。说明 HTTP 受理、模拟确认、SQLite 提交和 WS 状态回传各阶段。评审同时覆盖管理员权限、非法坐标、旧版本保存、设备离线和重复命令。性能指标按[需求规格](requirements.md)设计为后续实测项目。技术参考见 [FastAPI WebSocket 文档](https://fastapi.tiangolo.com/advanced/websockets/)。
