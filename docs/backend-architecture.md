@@ -57,6 +57,7 @@ flowchart TB
 | `GET /api/floors` | 查询当前家庭的楼层 ID，首版返回唯一楼层。空白演示数据允许房间、墙段和物品列表为空。 |
 | `GET /api/floors/{floorId}/layout` | 返回 `{floorId, revision, rooms, walls, items}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
 | `PUT /api/floors/{floorId}/layout` | 管理员提交 `{revision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存，返回保存后的布局。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
+| `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, xCm, yCm}`。沿用同一修订号和房间归属校验，成功返回更新后的物品和新修订号。 |
 | `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`。导入 `{revision, formatVersion:1, items}`，校验 ID、房间、类型、尺寸与坐标后整批追加，返回更新后的布局。 |
 | `GET /api/furniture-types` · `POST /api/furniture-types` · `PUT /api/furniture-types/{typeId}` | 读取目录，管理员新增和更新模板。模板携带示意图、默认尺寸、`configSchema`、`deviceTypeId` 和能力描述。 |
 | `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由管理员注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |

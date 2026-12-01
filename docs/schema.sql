@@ -1,8 +1,8 @@
--- SQLite design draft. Apply to a new database for design validation only.
+-- SQLite 迁移 001，应用启动时初始化空数据库。
 -- The application enables foreign keys on each connection.
 PRAGMA foreign_keys = ON;
 
-BEGIN;
+BEGIN IMMEDIATE;
 
 CREATE TABLE users (
     id TEXT PRIMARY KEY,
@@ -212,4 +212,5 @@ CREATE INDEX scene_actions_device_idx ON scene_actions(device_id);
 CREATE INDEX scene_runs_time_idx ON scene_runs(created_at DESC);
 CREATE UNIQUE INDEX temperature_one_active_idx ON temperature_sessions(device_id) WHERE ended_at IS NULL;
 
+PRAGMA user_version = 1;
 COMMIT;
