@@ -1,0 +1,20 @@
+# 后端 AI 文档索引
+
+`docs/` 存放 AI 生成或维护的项目文档，供后续 AI 和组员查阅。从这里进入对应主题，再按需查看源代码和记录。
+
+## 长期维护 `reference/`
+
+每个主题维护一份当前文档。需求、设计或协作口径变化时，直接更新对应文件。涉及尚未实现的行为时，在相关章节标注当前状态。
+
+- [共享需求与验收](reference/requirements.md)
+- [后端架构与接口](reference/backend-architecture.md)
+- [数据库设计](reference/database-design.md)
+- [团队分工与协作](reference/team-workflow.md)
+
+## 持续记录 `records/`
+
+按日期记录实际发生的变更、决策原因、验证结果和待办，最近的条目放在最上面。有源码、验证证据或 PR 时附链接。影响长期规则的决策同时更新对应的 `reference/` 文档，并从记录链接过去。
+
+- [开发与联调记录](records/development-log.md)
+
+启动方式见[项目 README](../README.md)，开发约定见 [AGENTS.md](../AGENTS.md)，运行时 SQL 迁移位于 [app/persistence/migrations/](../app/persistence/migrations/)。

@@ -1,6 +1,8 @@
 # 后端框架设计
 
-本阶段定义 FastAPI 后端在课程要求的五层架构中的职责、关键接口和一致性规则。系统按单户、单层、单后端进程设计，以软件模拟器走通建图、布放、控制、查状态和一键场景。数据库采用 SQLite，Vue 3 的 SVG 编辑器与 Babylon.js 视图共用户型与确认状态。需求见[需求规格](requirements.md)，持久化模型见[数据库设计](database-design.md)。
+[文档索引](../README.md)
+
+本阶段定义 FastAPI 后端在课程要求的五层架构中的职责、关键接口和一致性规则。系统按单户、多层、单后端进程设计，以软件模拟器走通建图、布放、控制、查状态和一键场景。数据库采用 SQLite，Vue 3 的 SVG 编辑器与 Babylon.js 视图共用户型与确认状态。需求见[需求规格](requirements.md)，持久化模型见[数据库设计](database-design.md)。
 
 ## 五层架构
 
@@ -54,9 +56,12 @@ flowchart TB
 | 方法与路径 | 用途与返回约定 |
 | --- | --- |
 | `POST /api/auth/login` · `GET /api/auth/me` · `POST /api/auth/logout` | 登录签发 HttpOnly 同源会话 Cookie，`me` 返回当前用户和角色，退出撤销会话并返回 204。写操作校验请求来源。 |
-| `GET /api/floors` | 查询当前家庭的楼层 ID，首版返回唯一楼层。空白演示数据允许房间、墙段和物品列表为空。 |
-| `GET /api/floors/{floorId}/layout` | 返回 `{floorId, revision, rooms, walls, items}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
-| `PUT /api/floors/{floorId}/layout` | 管理员提交 `{revision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存，返回保存后的布局。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
+| `POST /api/home` · `GET /api/home` | 创建或查看房屋。创建时可传长宽、轮廓、总高和楼层数。返回房屋和各层布局，包括计算得到的层高、标高和房屋总高。 |
+| `PUT /api/home` | 提交 `name`、`revision`、`boundary`、`defaultFloorHeightCm` 和 `floors`。已有楼层携带楼层修订号，新增楼层按数组顺序追加。可选 `targetTotalHeightCm` 将差额均摊给各层。各层草稿需包含 `id`、`name`、`rooms`、`walls`、`items`，可传 `boundaryOverride` 与 `heightOverrideCm`。整栋布局原子保存。 |
+| `GET /api/floors` | 按楼层顺序返回 `{items: [...]}`。还未创建房屋时列表为空。 |
+| `GET /api/floors/{floorId}/layout` | 返回 `{id, revision, homeRevision, rooms, walls, items, ...}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
+| `PUT /api/floors/{floorId}/layout` | 提交 `{revision, homeRevision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
+| `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, homeRevision, xCm, yCm}`，可选 `zCm`。沿用同一版本与房间归属校验，成功返回更新后的楼层布局。 |
 | `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`。导入 `{revision, formatVersion:1, items}`，校验 ID、房间、类型、尺寸与坐标后整批追加，返回更新后的布局。 |
 | `GET /api/furniture-types` · `POST /api/furniture-types` · `PUT /api/furniture-types/{typeId}` | 读取目录，管理员新增和更新模板。模板携带示意图、默认尺寸、`configSchema`、`deviceTypeId` 和能力描述。 |
 | `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由管理员注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |
@@ -68,7 +73,7 @@ flowchart TB
 | `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。 |
 | `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。 |
 
-未登录返回 401，权限不足返回 403，目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。
+基础户型接口现供本机联调。接入账号后，未登录返回 401，权限不足返回 403。目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。
 
 环境输入首版来自模拟器预置数据和管理员注入的演示样本。部署采用同源 Cookie，使用 HttpOnly、SameSite=Lax、生产 HTTPS 下 Secure。会话仅在数据库存摘要，密码存哈希。WS 握手校验会话及 Origin，退出、过期或权限变化后撤销连接授权。
 

@@ -4,18 +4,31 @@
 
 ## 当前阶段
 
-当前交付第 11 周的需求分析和框架设计。SQLite DDL 是用于评审的数据模型草案，REST 接口与运行服务安排在后续迭代。
+已接入 SQLite 和基础户型接口，支持从空白创建房屋、编辑多层户型、调整层高和布放物品。可控物品保存时自动绑定设备。当前户型接口供本机开发和联调使用，账号、设备控制和场景执行按后续模块接入。
+
+## 本机启动
+
+使用 Python 3.12+ 与 uv。在本仓库运行
+
+```sh
+uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+也可执行 `sh start.sh`。服务启动时初始化或迁移 `data/smart-home.sqlite3`。可通过 `SMART_HOME_DB_PATH` 指定另一个数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
+
+在 `/api/docs` 可用 `POST /api/home` 创建空白户型。请求体 `{"widthCm": 800, "depthCm": 600, "floorCount": 2, "totalHeightCm": 560}` 会生成一栋两层房屋。随后用 `PUT /api/floors/{floorId}/layout` 提交房间、墙段和物品。请求中的 `revision` 和 `homeRevision` 取自读取接口返回值。
+
+前端仓库的 Vite 开发代理默认访问该地址，并转发 `/api` 与 `/ws`。
 
 | 文档 | 内容 |
 | --- | --- |
-| [需求规格说明书](docs/requirements.md) | 单家庭场景、F1～F5、2D 和 3D、用例图、领域类图、智能灯状态机与验收目标 |
-| [后端框架设计](docs/backend-architecture.md) | 五层架构、接口、状态事件、保存与错误恢复 |
-| [数据库设计](docs/database-design.md) | ER 图、数据约束、布局版本、设备绑定、命令幂等、历史与场景运行 |
-| [SQLite 建表草案](docs/schema.sql) | 可在空数据库中执行的设计 DDL |
-| [前端框架与页面设计](https://github.com/ZheYi101/smart-home-frontend/blob/main/docs/frontend-architecture.md) | Vue 3 页面、SVG 编辑、Babylon.js 预览和状态管理 |
+| [后端文档索引](docs/README.md) | 供 AI 与组员查阅的需求、架构、数据库设计与开发记录 |
+| [SQLite 初始迁移](app/persistence/migrations/001-initial.sql) | 运行时初始化空数据库，记录迁移版本 |
+| [多层户型迁移](app/persistence/migrations/002-home-layout.sql) | 增加房屋、楼层轮廓和层高、物品竖向坐标，并注册基础模板 |
+| [前端仓库](https://github.com/ZheYi101/smart-home-frontend) 的 `docs/README.md` | 前端页面、交互设计、UI 风格与联调记录 |
 
 ## 开发协作
 
-采用轻量敏捷协作。先确定需求与核心框架，组员在共同设计上分工做精修和提高功能，合并前交叉评审，每周进行完整联调。详见[团队协作方式](docs/team-workflow.md)和[后端开发约定](AGENTS.md)。
+采用轻量敏捷协作。先确定需求与核心框架，组员在共同设计上分工做精修和提高功能，合并前交叉评审，每周进行完整联调。详见[团队协作方式](docs/reference/team-workflow.md)和[后端开发约定](AGENTS.md)。
 
 [前端仓库](https://github.com/ZheYi101/smart-home-frontend)
