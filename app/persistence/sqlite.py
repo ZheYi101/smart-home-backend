@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 
 SCHEMA_VERSION = 1
-SCHEMA_PATH = Path(__file__).resolve().parents[2] / "docs" / "schema.sql"
+SCHEMA_PATH = Path(__file__).resolve().with_name("migrations") / "001-initial.sql"
 
 
 class SQLiteDatabase:

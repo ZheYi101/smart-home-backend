@@ -1,6 +1,12 @@
 # 后端仓库开发约定
 
-本文件适用于 `smart-home-backend`。需求和联调口径以两仓设计文档为准。团队分工与互评见[团队协作方式](docs/team-workflow.md)。
+本文件适用于 `smart-home-backend`。需求和联调口径以两仓设计文档为准。团队分工与互评见[团队协作方式](docs/reference/team-workflow.md)。
+
+## AI 文档
+
+- `docs/` 存放 AI 生成或维护、供后续 AI 和组员查阅的项目资料。先读 [docs/README.md](docs/README.md)，再按任务读取相关文档。
+- 当前需求、设计和长期约定在 `docs/reference/` 原地维护。开发进展、联调结果和设计决策的来由按日期记入 `docs/records/`。
+- 根目录 README 提供项目入口、启动和联调方法。运行时 SQL 迁移归 `app/persistence/migrations/`。
 
 ## 课程开发与 Git 规范
 
@@ -23,4 +29,4 @@
 - 第 11 周讲清五层职责、依赖方向和关键接口。架构评审通过后进入大模块开发。
 - 第 13 周至少演示建图、布放、控制、状态查询。第 15 周冻结功能并只修缺陷，第 16 周交付和答辩。
 
-依据课程设计指导书第 1.3、2.3、3.1～3.3、4.4、5.2～5.3 节。实施约定见[后端框架](docs/backend-architecture.md)与[数据库设计](docs/database-design.md)。
+依据课程设计指导书第 1.3、2.3、3.1～3.3、4.4、5.2～5.3 节。实施约定见[后端框架](docs/reference/backend-architecture.md)与[数据库设计](docs/reference/database-design.md)。

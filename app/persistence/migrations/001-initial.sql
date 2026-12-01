@@ -1,4 +1,4 @@
--- SQLite 迁移 001，应用启动时初始化空数据库。
+-- SQLite 迁移 001，初始化空数据库。
 -- The application enables foreign keys on each connection.
 PRAGMA foreign_keys = ON;
 

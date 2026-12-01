@@ -24,4 +24,4 @@
 - 每周至少一次代码互评和一次完整合并联调。可把 PR 的评审记录和联调结论作为过程考核证据。联调记录注明日期、前后端分支或提交、测试场景、结果和待修项。
 - 前后端一起跑建图、布放、设备控制、状态查询和场景的当前迭代路径。接口改动用关联的 Issue 或 PR 串起两个仓库。
 
-[后端开发约定](../AGENTS.md) · [前端开发约定](https://github.com/ZheYi101/smart-home-frontend/blob/main/AGENTS.md)
+[后端开发约定](../../AGENTS.md) · [前端开发约定](https://github.com/ZheYi101/smart-home-frontend/blob/main/AGENTS.md) · [开发与联调记录](../records/development-log.md)
