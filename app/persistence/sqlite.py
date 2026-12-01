@@ -2,8 +2,9 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 
-SCHEMA_VERSION = 1
-SCHEMA_PATH = Path(__file__).resolve().with_name("migrations") / "001-initial.sql"
+MIGRATION_DIR = Path(__file__).resolve().with_name("migrations")
+MIGRATIONS = (MIGRATION_DIR / "001-initial.sql", MIGRATION_DIR / "002-home-layout.sql")
+SCHEMA_VERSION = len(MIGRATIONS)
 
 
 class SQLiteDatabase:
@@ -23,17 +24,22 @@ class SQLiteDatabase:
     def initialize(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as connection:
-            if self._schema_version(connection) == 0:
+            for version, migration in enumerate(MIGRATIONS, start=1):
+                if self._schema_version(connection) >= version:
+                    continue
                 try:
-                    connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+                    connection.executescript(migration.read_text(encoding="utf-8"))
                 except sqlite3.Error:
                     connection.rollback()
                     # A concurrent startup may have finished the same migration.
-                    if self._schema_version(connection) != SCHEMA_VERSION:
+                    if self._schema_version(connection) < version:
                         raise
+                finally:
+                    connection.execute("PRAGMA foreign_keys = ON")
             if self._schema_version(connection) != SCHEMA_VERSION:
                 raise RuntimeError("SQLite 迁移版本与应用不匹配")
             connection.execute("SELECT revision FROM floors LIMIT 1").fetchone()
+            connection.execute("SELECT revision FROM homes LIMIT 1").fetchone()
 
     def is_ready(self) -> bool:
         if not self._path.is_file():
@@ -41,6 +47,7 @@ class SQLiteDatabase:
         try:
             with closing(self.connect()) as connection:
                 connection.execute("SELECT revision FROM floors LIMIT 1").fetchone()
+                connection.execute("SELECT revision FROM homes LIMIT 1").fetchone()
                 return self._schema_version(connection) == SCHEMA_VERSION
         except sqlite3.Error:
             return False

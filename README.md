@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已建立 FastAPI 应用装配、系统状态用例和 SQLite 初始化。当前可通过 `GET /api/health` 检查服务以及数据库是否就绪。户型写入、账号、控制和场景接口按后续模块接入。
+已接入 SQLite 和基础户型接口，支持从空白创建房屋、编辑多层户型、调整层高和布放物品。可控物品保存时自动绑定设备。当前户型接口供本机开发和联调使用，账号、设备控制和场景执行按后续模块接入。
 
 ## 本机启动
 
@@ -14,7 +14,9 @@
 uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-也可执行 `sh start.sh`。服务启动时初始化 `data/smart-home.sqlite3`，后续启动检查迁移版本。可通过 `SMART_HOME_DB_PATH` 指定数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
+也可执行 `sh start.sh`。服务启动时初始化或迁移 `data/smart-home.sqlite3`。可通过 `SMART_HOME_DB_PATH` 指定另一个数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
+
+在 `/api/docs` 可用 `POST /api/home` 创建空白户型。请求体 `{"widthCm": 800, "depthCm": 600, "floorCount": 2, "totalHeightCm": 560}` 会生成一栋两层房屋。随后用 `PUT /api/floors/{floorId}/layout` 提交房间、墙段和物品。请求中的 `revision` 和 `homeRevision` 取自读取接口返回值。
 
 前端仓库的 Vite 开发代理默认访问该地址，并转发 `/api` 与 `/ws`。
 
@@ -22,6 +24,7 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 | --- | --- |
 | [后端文档索引](docs/README.md) | 供 AI 与组员查阅的需求、架构、数据库设计与开发记录 |
 | [SQLite 初始迁移](app/persistence/migrations/001-initial.sql) | 运行时初始化空数据库，记录迁移版本 |
+| [多层户型迁移](app/persistence/migrations/002-home-layout.sql) | 增加房屋、楼层轮廓和层高、物品竖向坐标，并注册基础模板 |
 | [前端仓库](https://github.com/ZheYi101/smart-home-frontend) 的 `docs/README.md` | 前端页面、交互设计、UI 风格与联调记录 |
 
 ## 开发协作
