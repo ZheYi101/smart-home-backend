@@ -82,10 +82,6 @@ class TemperatureService:
             bool(device.values.get("power")),
         )
         prefix = f"temp-{uuid4().hex[:12]}"
-        if decision.desired_power:
-            await self._ensure_mode_target(
-                device, calculation.mode, calculation.target_c, prefix,
-            )
         await self._apply_decision(device, calculation.mode, calculation.target_c, decision, prefix)
 
         self._environment.end_session_for_device(device.device_id, "启动新的自动温控会话")
@@ -231,6 +227,9 @@ class TemperatureService:
         decision,
         prefix: str,
     ) -> None:
+        # 会话期望开启时，先确保空调采用本次会话计算出的模式和目标温度。
+        if decision.desired_power:
+            await self._ensure_mode_target(device, mode, target, prefix)
         if decision.action == "keep":
             return
         if decision.action == "turn_on":
