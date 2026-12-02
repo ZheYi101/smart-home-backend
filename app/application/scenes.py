@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import asyncio
+
+from app.application.temperature import TemperatureFailure, TemperatureService, TemperatureSkip
+from app.control.events import EventBus
+from app.control.service import DeviceControlService
+from app.domain.devices import CommandRequest, DeviceError, DeviceSnapshot
+from app.domain.scenes import (
+    RunScene,
+    SaveScene,
+    Scene,
+    SceneAction,
+    SceneError,
+    SceneRun,
+    SceneRunAccepted,
+    SceneRunStep,
+)
+from app.persistence.devices import SQLiteDeviceRepository
+from app.persistence.scenes import SQLiteSceneRepository
+from app.policy import temperature as policy
+
+TERMINAL = {"succeeded", "failed", "timed_out"}
+
+
+class ManageScenes:
+    def __init__(
+        self,
+        scenes: SQLiteSceneRepository,
+        devices: SQLiteDeviceRepository,
+        control: DeviceControlService,
+        temperature: TemperatureService,
+        events: EventBus,
+        command_timeout: float = 6.0,
+    ) -> None:
+        self._scenes = scenes
+        self._devices = devices
+        self._control = control
+        self._temperature = temperature
+        self._events = events
+        self._command_timeout = command_timeout
+        self._tasks: set[asyncio.Task] = set()
+
+    def list(self) -> list[Scene]:
+        scenes = self._scenes.list_scenes()
+        result: list[Scene] = []
+        for scene in scenes:
+            if scene.actions:
+                result.append(scene)
+                continue
+            actions = self._preset_actions(scene)
+            if not actions:
+                result.append(scene)
+                continue
+            result.append(
+                self._scenes.save_scene(scene.id, scene.enabled, scene.conditions, actions)
+            )
+        return result
+
+    def _preset_actions(self, scene: Scene) -> list[SceneAction]:
+        """预设动作为空时，按当前设备补齐默认动作，兼容空白数据库。"""
+        devices = self._devices.list()
+        light = next((item for item in devices if item.type_id == "builtin.light"), None)
+        air_conditioner = next(
+            (item for item in devices if item.type_id == "builtin.air_conditioner"), None,
+        )
+        curtain = next((item for item in devices if item.type_id == "builtin.curtain"), None)
+        actions: list[SceneAction] = []
+
+        def add(
+            action_type: str,
+            device: DeviceSnapshot,
+            capability: str | None = None,
+            value: object | None = None,
+            delay_ms: int = 0,
+            parameters: dict[str, object] | None = None,
+        ) -> None:
+            actions.append(SceneAction(
+                position=len(actions),
+                action_type=action_type,
+                device_id=device.device_id,
+                device_name=device.name,
+                room_id=device.room_id,
+                capability=capability,
+                value=value,
+                delay_ms=delay_ms,
+                parameters=parameters or {},
+            ))
+
+        if scene.kind == "home":
+            if light is not None:
+                add("device_command", light, "power", True)
+                add("device_command", light, "brightness", 70)
+            if air_conditioner is not None:
+                add("dynamic_temperature", air_conditioner)
+        elif scene.kind == "away":
+            if light is not None:
+                add("device_command", light, "power", False)
+            if air_conditioner is not None:
+                add(
+                    "stop_temperature", air_conditioner,
+                    parameters={"powerOff": True, "reason": "离家场景结束自动温控"},
+                )
+            if curtain is not None:
+                add("device_command", curtain, "opening", 0, delay_ms=1000)
+        else:
+            if light is not None:
+                add("device_command", light, "brightness", 20)
+                add("device_command", light, "colorTemperature", 2700)
+                add("device_command", light, "power", False, delay_ms=5000)
+        return actions
+
+    def get(self, scene_id: str) -> Scene:
+        scene = self._scenes.get_scene(scene_id)
+        if scene is None:
+            raise SceneError("SCENE_NOT_FOUND", "场景不存在", 404, sceneId=scene_id)
+        return scene
+
+    def save(self, scene_id: str, request: SaveScene) -> Scene:
+        self.get(scene_id)
+        actions = [self._validated_action(index, action) for index, action in enumerate(request.actions)]
+        try:
+            return self._scenes.save_scene(scene_id, request.enabled, request.conditions, actions)
+        except KeyError:
+            raise SceneError("SCENE_NOT_FOUND", "场景不存在", 404, sceneId=scene_id) from None
+
+    def runs(self, scene_id: str, limit: int = 10) -> list[SceneRun]:
+        self.get(scene_id)
+        return self._scenes.list_runs(scene_id, limit)
+
+    def get_run(self, run_id: str) -> SceneRun:
+        run = self._scenes.get_run(run_id)
+        if run is None:
+            raise SceneError("SCENE_RUN_NOT_FOUND", "场景运行记录不存在", 404, runId=run_id)
+        return run
+
+    def run(self, scene_id: str, request: RunScene) -> SceneRunAccepted:
+        scene = self.get(scene_id)
+        existing = self._scenes.run_for_request(scene_id, request.request_id)
+        if existing is not None:
+            return SceneRunAccepted(
+                run_id=existing.id, scene_id=existing.scene_id, status=existing.status,
+            )
+        if not scene.enabled:
+            raise SceneError("SCENE_DISABLED", "场景未启用，无法执行", 409, sceneId=scene_id)
+
+        run, created = self._scenes.create_run(
+            scene, request.request_id, request.context, scene.actions,
+        )
+        if not created:
+            return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
+
+        failure = self._condition_failure(scene, run)
+        if failure is not None:
+            for step in run.steps:
+                run = self._scenes.finish_step(run.id, step.position, "skipped", failure) or run
+            run = self._scenes.set_run_status(run.id, "skipped", failure, finished=True) or run
+            self._publish(run)
+            return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
+
+        task = asyncio.create_task(self._execute(run.id, scene.actions))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
+
+    def _condition_failure(self, scene: Scene, run: SceneRun) -> str | None:
+        if not scene.actions:
+            return "场景尚未配置动作，已跳过本次运行"
+        if scene.conditions.require_confirmed_empty:
+            confirmed = run.context.get("confirmedEmpty") is True
+            if not confirmed:
+                return "未确认家中无人，已跳过本次离家场景"
+        if scene.conditions.require_any_device_online:
+            devices = [self._devices.get(action.device_id) for action in scene.actions]
+            if not any(device is not None and device.online for device in devices):
+                return "场景内设备全部离线，已跳过本次运行"
+        return None
+
+    async def _execute(self, run_id: str, actions: list[SceneAction]) -> None:
+        run = self._scenes.set_run_status(run_id, "running")
+        if run is not None:
+            self._publish(run)
+        for action in actions:
+            run = self._scenes.start_step(run_id, action.position)
+            if run is not None:
+                self._publish(run)
+            status, reason, details = await self._perform(run_id, action)
+            run = self._scenes.finish_step(run_id, action.position, status, reason, details)
+            if run is not None:
+                self._publish(run)
+
+        final = self._scenes.get_run(run_id)
+        if final is None:
+            return
+        status = self._final_status(final.steps)
+        final = self._scenes.set_run_status(run_id, status, finished=True) or final
+        self._publish(final)
+
+    async def _perform(self, run_id: str, action: SceneAction):
+        if action.delay_ms:
+            await asyncio.sleep(action.delay_ms / 1000)
+        try:
+            if action.action_type == "device_command":
+                return await self._run_command(run_id, action)
+            if action.action_type == "dynamic_temperature":
+                return await self._run_temperature(run_id, action)
+            if action.action_type == "stop_temperature":
+                details = await self._temperature.stop(action.device_id, action.parameters)
+                return "succeeded", None, details
+            raise ValueError(f"未知动作类型 {action.action_type}")
+        except TemperatureSkip as error:
+            details = self._calculation_details(error)
+            return "skipped", error.reason, details
+        except (TemperatureFailure, DeviceError) as error:
+            return "failed", str(error), {}
+        except Exception as error:  # noqa: BLE001 - one failed action must not stop the run
+            return "failed", f"执行失败：{error}", {}
+
+    async def _run_command(self, run_id: str, action: SceneAction):
+        if action.capability is None or action.value is None:
+            return "failed", "设备命令动作缺少能力或参数", {}
+        request_id = f"scene-{run_id[:8]}-{action.position}"
+        try:
+            result = await self._control.submit(
+                action.device_id,
+                CommandRequest(
+                    request_id=request_id,
+                    capability=action.capability,
+                    value=action.value,
+                ),
+                source="scene",
+            )
+        except DeviceError as error:
+            return "failed", str(error), {"requestId": request_id}
+        record = await self._wait_command(action.device_id, result.command.request_id)
+        details = {
+            "requestId": result.command.request_id,
+            "commandStatus": record.status if record is not None else "unknown",
+        }
+        if record is None:
+            return "failed", "未找到命令执行记录", details
+        if record.status == "succeeded":
+            return "succeeded", None, details
+        if record.status == "timed_out":
+            return "timed_out", record.reason or "设备确认超时", details
+        return "failed", record.reason or "设备执行失败", details
+
+    async def _run_temperature(self, run_id: str, action: SceneAction):
+        device = self._devices.get(action.device_id)
+        if device is None:
+            return "failed", "温控设备不存在", {}
+        strategy = action.parameters.get("strategy")
+        details = await self._temperature.start(
+            device,
+            device.room_id,
+            run_id,
+            strategy if isinstance(strategy, dict) else None,
+        )
+        return "succeeded", None, details
+
+    async def _wait_command(self, device_id: str, request_id: str):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._command_timeout
+        record = None
+        while True:
+            record = self._devices.command(device_id, request_id)
+            if record is not None and record.status in TERMINAL:
+                return record
+            if loop.time() >= deadline:
+                return record
+            await asyncio.sleep(0.1)
+
+    @staticmethod
+    def _final_status(steps: list[SceneRunStep]) -> str:
+        statuses = [step.status for step in steps]
+        if statuses and all(status == "succeeded" for status in statuses):
+            return "succeeded"
+        if statuses and all(status == "skipped" for status in statuses):
+            return "skipped"
+        if "succeeded" in statuses:
+            return "partial"
+        return "failed"
+
+    @staticmethod
+    def _calculation_details(error: TemperatureSkip) -> dict[str, object]:
+        details: dict[str, object] = {}
+        if error.calculation is not None:
+            details["calculation"] = error.calculation.model_dump(by_alias=True)
+        return details
+
+    def _validated_action(self, position: int, action) -> SceneAction:
+        device = self._devices.get(action.device_id)
+        if device is None:
+            raise SceneError(
+                "ACTION_DEVICE_NOT_FOUND", f"第 {position + 1} 个动作的设备不存在", 422,
+                position=position, deviceId=action.device_id,
+            )
+        parameters = dict(action.parameters)
+        if action.action_type == "device_command":
+            if action.capability is None or action.value is None:
+                raise SceneError(
+                    "ACTION_VALUE_REQUIRED", f"第 {position + 1} 个动作缺少能力或参数", 422,
+                    position=position,
+                )
+            self._control.validate(action.device_id, action.capability, action.value)
+        elif action.action_type == "dynamic_temperature":
+            self._require_capability(device, "targetTemperature", position)
+            self._require_capability(device, "mode", position)
+            raw = parameters.get("strategy")
+            if raw is not None and not isinstance(raw, dict):
+                raise SceneError(
+                    "INVALID_TEMPERATURE_STRATEGY", "温控策略必须是对象", 422, position=position,
+                )
+            try:
+                parameters["strategy"] = policy.normalize_strategy(raw)
+            except ValueError as error:
+                raise SceneError(
+                    "INVALID_TEMPERATURE_STRATEGY", str(error), 422, position=position,
+                ) from None
+        else:
+            self._require_capability(device, "targetTemperature", position)
+            power_off = parameters.get("powerOff", True)
+            if not isinstance(power_off, bool):
+                raise SceneError(
+                    "INVALID_STOP_TEMPERATURE", "powerOff 必须是布尔值", 422, position=position,
+                )
+            reason = parameters.get("reason")
+            if reason is not None and not isinstance(reason, str):
+                raise SceneError(
+                    "INVALID_STOP_TEMPERATURE", "reason 必须是字符串", 422, position=position,
+                )
+            parameters = {"powerOff": power_off}
+            if reason:
+                parameters["reason"] = reason
+        return SceneAction(
+            position=position,
+            action_type=action.action_type,
+            device_id=device.device_id,
+            device_name=device.name,
+            room_id=device.room_id,
+            capability=action.capability,
+            value=action.value,
+            delay_ms=action.delay_ms,
+            parameters=parameters,
+        )
+
+    def _require_capability(self, device: DeviceSnapshot, capability: str, position: int) -> None:
+        found = self._devices.capability(device.device_id, capability)
+        if found is None or not found["writable"]:
+            raise SceneError(
+                "ACTION_DEVICE_UNSUPPORTED",
+                f"第 {position + 1} 个动作的设备不支持 {capability} 能力",
+                422,
+                position=position,
+                deviceId=device.device_id,
+            )
+
+    def _publish(self, run: SceneRun) -> None:
+        self._events.publish("scene.run", run.model_dump(by_alias=True))

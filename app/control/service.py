@@ -21,7 +21,12 @@ class DeviceRepository(Protocol):
     def command(self, device_id: str, request_id: str) -> CommandRecord | None: ...
 
     def create_command(
-        self, device_id: str, request_id: str, capability: str, value: object
+        self,
+        device_id: str,
+        request_id: str,
+        capability: str,
+        value: object,
+        source: str = "manual",
     ) -> tuple[CommandRecord, bool]: ...
 
     def set_command_status(
@@ -48,18 +53,33 @@ class DeviceControlService:
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task] = set()
 
-    async def submit(self, device_id: str, request: CommandRequest) -> CommandSubmit:
+    def validate(
+        self,
+        device_id: str,
+        capability_key: str,
+        value: object,
+    ) -> tuple[DeviceSnapshot, dict]:
+        """校验设备、能力与参数，供命令提交和场景配置共用。"""
         device = self._repository.get(device_id)
         if device is None:
             raise DeviceError("DEVICE_NOT_FOUND", "设备不存在", 404, deviceId=device_id)
-        capability = self._repository.capability(device_id, request.capability)
+        capability = self._repository.capability(device_id, capability_key)
         if capability is None:
             raise DeviceError("UNKNOWN_CAPABILITY", "设备不支持该能力", 422,
-                              capability=request.capability)
+                              capability=capability_key)
         if not capability["writable"]:
             raise DeviceError("CAPABILITY_READ_ONLY", "该能力只读", 422,
-                              capability=request.capability)
-        self._validate_value(capability, request.value)
+                              capability=capability_key)
+        self._validate_value(capability, value)
+        return device, capability
+
+    async def submit(
+        self,
+        device_id: str,
+        request: CommandRequest,
+        source: str = "manual",
+    ) -> CommandSubmit:
+        device, _ = self.validate(device_id, request.capability, request.value)
 
         existing = self._repository.command(device_id, request.request_id)
         if existing is not None:
@@ -70,7 +90,7 @@ class DeviceControlService:
             raise DeviceError("DEVICE_OFFLINE", "设备离线，无法下发命令", 409, deviceId=device_id)
 
         record, created = self._repository.create_command(
-            device_id, request.request_id, request.capability, request.value,
+            device_id, request.request_id, request.capability, request.value, source,
         )
         self._require_same_intent(record, request)
         if not created:
