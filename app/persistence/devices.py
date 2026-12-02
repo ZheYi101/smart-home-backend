@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import sqlite3
+
+from app.domain.devices import CommandRecord, DeviceSnapshot, HistoryEntry, utc_now
+from app.persistence.sqlite import SQLiteDatabase
+
+DEVICE_QUERY = """
+    SELECT d.id AS device_id, d.item_id, i.floor_id, i.room_id,
+           d.device_type_id AS type_id, i.name, d.online, d.state_json,
+           d.version, d.updated_at
+    FROM devices AS d
+    JOIN items AS i ON i.id = d.item_id
+"""
+
+
+def _snapshot(row) -> DeviceSnapshot:
+    return DeviceSnapshot(
+        device_id=row["device_id"],
+        item_id=row["item_id"],
+        floor_id=row["floor_id"],
+        room_id=row["room_id"],
+        type_id=row["type_id"],
+        name=row["name"],
+        online=bool(row["online"]),
+        values=json.loads(row["state_json"]),
+        version=row["version"],
+        updated_at=row["updated_at"],
+    )
+
+
+class SQLiteDeviceRepository:
+    def __init__(self, database: SQLiteDatabase) -> None:
+        self._database = database
+
+    def list(
+        self,
+        floor_id: str | None = None,
+        room_id: str | None = None,
+        type_id: str | None = None,
+    ) -> list[DeviceSnapshot]:
+        query = DEVICE_QUERY + " WHERE d.archived_at IS NULL AND i.archived_at IS NULL"
+        parameters: list[object] = []
+        if floor_id is not None:
+            query += " AND i.floor_id = ?"
+            parameters.append(floor_id)
+        if room_id is not None:
+            query += " AND i.room_id = ?"
+            parameters.append(room_id)
+        if type_id is not None:
+            query += " AND d.device_type_id = ?"
+            parameters.append(type_id)
+        query += " ORDER BY i.name, d.id"
+        with closing(self._database.connect()) as connection:
+            return [_snapshot(row) for row in connection.execute(query, parameters)]
+
+    def get(self, device_id: str) -> DeviceSnapshot | None:
+        with closing(self._database.connect()) as connection:
+            return self._get_with(connection, device_id)
+
+    @staticmethod
+    def _get_with(connection, device_id: str) -> DeviceSnapshot | None:
+        row = connection.execute(
+            DEVICE_QUERY + " WHERE d.id = ? AND d.archived_at IS NULL AND i.archived_at IS NULL",
+            (device_id,),
+        ).fetchone()
+        return None if row is None else _snapshot(row)
+
+    def capability(self, device_id: str, capability: str) -> dict | None:
+        with closing(self._database.connect()) as connection:
+            row = connection.execute("""
+                SELECT dc.capability_key, dc.value_type, dc.writable, dc.unit,
+                       dc.constraints_json, dc.default_json
+                FROM devices AS d
+                JOIN device_capabilities AS dc ON dc.device_type_id = d.device_type_id
+                WHERE d.id = ? AND dc.capability_key = ?
+            """, (device_id, capability)).fetchone()
+            if row is None:
+                return None
+            constraints = json.loads(row["constraints_json"])
+            return {
+                "key": row["capability_key"],
+                "value_type": row["value_type"],
+                "writable": bool(row["writable"]),
+                "unit": row["unit"],
+                "minimum": constraints.get("min"),
+                "maximum": constraints.get("max"),
+                "options": constraints.get("options"),
+                "default": json.loads(row["default_json"]),
+            }
+
+    def command(self, device_id: str, request_id: str) -> CommandRecord | None:
+        with closing(self._database.connect()) as connection:
+            return self._command_with(connection, device_id, request_id)
+
+    @staticmethod
+    def _command_with(connection, device_id: str, request_id: str) -> CommandRecord | None:
+        row = connection.execute("""
+            SELECT request_id, device_id, capability_key, value_json, status, reason
+            FROM device_commands WHERE device_id = ? AND request_id = ?
+        """, (device_id, request_id)).fetchone()
+        if row is None:
+            return None
+        return CommandRecord(
+            request_id=row["request_id"],
+            device_id=row["device_id"],
+            capability=row["capability_key"],
+            value=json.loads(row["value_json"]),
+            status=row["status"],
+            reason=row["reason"],
+        )
+
+    def create_command(
+        self,
+        device_id: str,
+        request_id: str,
+        capability: str,
+        value: object,
+    ) -> tuple[CommandRecord, bool]:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("""
+                    INSERT INTO device_commands
+                        (device_id, request_id, source, capability_key, value_json, status, created_at)
+                    VALUES (?, ?, 'manual', ?, ?, 'pending', ?)
+                """, (device_id, request_id, capability,
+                      json.dumps(value, ensure_ascii=False), utc_now()))
+            except sqlite3.IntegrityError:
+                existing = self._command_with(connection, device_id, request_id)
+                if existing is None:
+                    raise
+                return existing, False
+            command = self._command_with(connection, device_id, request_id)
+            if command is None:
+                raise RuntimeError("命令写入后未找到记录")
+            return command, True
+
+    def set_command_status(
+        self,
+        device_id: str,
+        request_id: str,
+        status: str,
+        reason: str | None = None,
+    ) -> None:
+        finished_at = utc_now() if status in ("succeeded", "failed", "timed_out") else None
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("""
+                UPDATE device_commands SET status = ?, reason = ?, finished_at = ?
+                WHERE device_id = ? AND request_id = ?
+            """, (status, reason, finished_at, device_id, request_id))
+
+    def apply_state(
+        self,
+        device_id: str,
+        values: dict[str, object],
+        command_request_id: str | None = None,
+    ) -> DeviceSnapshot:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("""
+                SELECT online, state_json, version FROM devices
+                WHERE id = ? AND archived_at IS NULL
+            """, (device_id,)).fetchone()
+            if row is None:
+                raise RuntimeError("设备不存在")
+            state = json.loads(row["state_json"])
+            state.update(values)
+            version = row["version"] + 1
+            now = utc_now()
+            connection.execute("""
+                UPDATE devices SET state_json = ?, version = ?, updated_at = ?
+                WHERE id = ?
+            """, (json.dumps(state, ensure_ascii=False), version, now, device_id))
+            connection.execute("""
+                INSERT INTO device_state_history
+                    (device_id, version, observed_at, online, state_json, command_request_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (device_id, version, now, row["online"],
+                  json.dumps(state, ensure_ascii=False), command_request_id))
+            snapshot = self._get_with(connection, device_id)
+            if snapshot is None:
+                raise RuntimeError("设备状态写入后未找到设备")
+            return snapshot
+
+    def set_online(self, device_id: str, online: bool) -> DeviceSnapshot:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("""
+                SELECT online, state_json, version FROM devices
+                WHERE id = ? AND archived_at IS NULL
+            """, (device_id,)).fetchone()
+            if row is None:
+                raise RuntimeError("设备不存在")
+            if bool(row["online"]) == online:
+                snapshot = self._get_with(connection, device_id)
+                if snapshot is None:
+                    raise RuntimeError("设备不存在")
+                return snapshot
+            version = row["version"] + 1
+            now = utc_now()
+            connection.execute("""
+                UPDATE devices SET online = ?, version = ?, updated_at = ?
+                WHERE id = ?
+            """, (1 if online else 0, version, now, device_id))
+            connection.execute("""
+                INSERT INTO device_state_history
+                    (device_id, version, observed_at, online, state_json, command_request_id)
+                VALUES (?, ?, ?, ?, ?, NULL)
+            """, (device_id, version, now, 1 if online else 0, row["state_json"]))
+            snapshot = self._get_with(connection, device_id)
+            if snapshot is None:
+                raise RuntimeError("设备不存在")
+            return snapshot
+
+    def history(
+        self,
+        device_id: str,
+        from_iso: str | None = None,
+        to_iso: str | None = None,
+        limit: int = 50,
+    ) -> list[HistoryEntry]:
+        query = """
+            SELECT version, observed_at, online, state_json
+            FROM device_state_history WHERE device_id = ?
+        """
+        parameters: list[object] = [device_id]
+        if from_iso is not None:
+            query += " AND observed_at >= ?"
+            parameters.append(from_iso)
+        if to_iso is not None:
+            query += " AND observed_at <= ?"
+            parameters.append(to_iso)
+        query += " ORDER BY version DESC LIMIT ?"
+        parameters.append(limit)
+        with closing(self._database.connect()) as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [
+            HistoryEntry(
+                version=row["version"],
+                observed_at=row["observed_at"],
+                online=bool(row["online"]),
+                values=json.loads(row["state_json"]),
+            )
+            for row in reversed(rows)
+        ]
+
+    def recover_interrupted_commands(self) -> int:
+        with closing(self._database.connect()) as connection, connection:
+            cursor = connection.execute("""
+                UPDATE device_commands
+                SET status = 'failed', reason = '服务重启中断', finished_at = ?
+                WHERE status IN ('pending', 'running')
+            """, (utc_now(),))
+            return cursor.rowcount

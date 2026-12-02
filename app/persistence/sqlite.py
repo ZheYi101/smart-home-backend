@@ -3,7 +3,12 @@ from pathlib import Path
 import sqlite3
 
 MIGRATION_DIR = Path(__file__).resolve().with_name("migrations")
-MIGRATIONS = (MIGRATION_DIR / "001-initial.sql", MIGRATION_DIR / "002-home-layout.sql")
+MIGRATIONS = (
+    MIGRATION_DIR / "001-initial.sql",
+    MIGRATION_DIR / "002-home-layout.sql",
+    MIGRATION_DIR / "003-catalog-metadata.sql",
+    MIGRATION_DIR / "004-device-demo.sql",
+)
 SCHEMA_VERSION = len(MIGRATIONS)
 
 
