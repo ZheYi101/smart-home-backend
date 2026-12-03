@@ -66,7 +66,7 @@ class ManageDevices:
 
     async def submit(self, device_id: str, request: CommandRequest) -> CommandSubmit:
         result = await self._control.submit(device_id, request)
-        if self._on_manual_command is not None:
+        if result.created and self._on_manual_command is not None:
             self._on_manual_command(device_id)
         return result
 

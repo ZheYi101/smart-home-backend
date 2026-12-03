@@ -1,19 +1,22 @@
+import asyncio
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from app.application.temperature import TemperatureService
+from app.application.devices import ManageDevices
+from app.application.temperature import TemperatureService, TemperatureSkip
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.devices.simulator import SimulatedDeviceAdapter
+from app.domain.devices import CommandRequest
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
 from app.persistence.sqlite import SQLiteDatabase
 
 
 class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
-    """回归：会话启动时空调关闭，升温重查开启后必须采用会话目标温度。"""
+    """验证自动温控与手动接管的确认状态。"""
 
     async def asyncSetUp(self) -> None:
         self._temporary = tempfile.TemporaryDirectory()
@@ -30,6 +33,9 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.control = DeviceControlService(self.devices, self.adapter, self.events)
         self.temperature = TemperatureService(
             self.environment, self.devices, self.control, self.events,
+        )
+        self.manual = ManageDevices(
+            self.devices, self.control, self.adapter, self.events, self.temperature.end_for_manual,
         )
         self.addAsyncCleanup(self.control.shutdown)
 
@@ -111,3 +117,108 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(session)
         self.assertIsNotNone(session.last_decision)
         self.assertEqual(session.last_decision["action"], "turn_on")
+
+    def _pause_device_command(self, capability: str, value: object) -> tuple[asyncio.Event, asyncio.Event]:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        execute = self.adapter.execute
+
+        async def pause(device, key, command_value):
+            if key == capability and command_value == value:
+                entered.set()
+                await release.wait()
+            return await execute(device, key, command_value)
+
+        self.adapter.execute = pause
+        return entered, release
+
+    async def _start_cooling(self, indoor: float) -> dict[str, object]:
+        self.environment.add_sample("room-test", indoor, 36, 75, "summer", "test")
+        return await self.temperature.start(
+            self.manual.snapshot("device-test"), "room-test", "run-test",
+            {"coolTargetC": 26, "heatTargetC": 20, "freshnessMinutes": 30},
+        )
+
+    async def _manual_off(self, request_id: str):
+        return await self.manual.submit("device-test", CommandRequest(
+            request_id=request_id, capability="power", value=False,
+        ))
+
+    async def _wait_manual_success(self, request_id: str) -> None:
+        async with asyncio.timeout(5):
+            while True:
+                record = self.manual.command("device-test", request_id)
+                if record.status in {"succeeded", "failed", "timed_out"}:
+                    self.assertEqual(record.status, "succeeded")
+                    return
+                await asyncio.sleep(.01)
+
+    async def test_manual_off_supersedes_reevaluation_waiting_on_target(self) -> None:
+        await self._start_cooling(25.5)
+        self.environment.add_sample("room-test", 30, 36, 75, "summer", "test")
+        entered, release = self._pause_device_command("targetTemperature", 26)
+        queue = self.events.subscribe()
+        recheck = asyncio.create_task(self.temperature.recheck_room("room-test"))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            await self._manual_off("manual-during-recheck")
+            release.set()
+            await recheck
+            await self._wait_manual_success("manual-during-recheck")
+
+        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        self.assertEqual(self.temperature.sessions(), [])
+        statuses = []
+        while not queue.empty():
+            event = queue.get_nowait()
+            if event["type"] == "temperature.session":
+                statuses.append(event["data"]["status"])
+        self.assertEqual(statuses, ["ended"])
+
+    async def test_manual_off_supersedes_start_with_unconfirmed_power_on(self) -> None:
+        entered, release = self._pause_device_command("power", True)
+        queue = self.events.subscribe()
+        start = asyncio.create_task(self._start_cooling(30))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            await self._manual_off("manual-during-start")
+            release.set()
+            with self.assertRaises(TemperatureSkip):
+                await start
+            await self._wait_manual_success("manual-during-start")
+
+        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        self.assertEqual(self.temperature.sessions(), [])
+        while not queue.empty():
+            event = queue.get_nowait()
+            self.assertNotEqual(event["type"], "temperature.session")
+            if event["type"] == "device.state":
+                self.assertFalse(event["data"]["values"]["power"])
+
+    async def test_replay_of_completed_manual_command_preserves_new_session(self) -> None:
+        first = await self._manual_off("previous-manual")
+        self.assertTrue(first.created)
+        await self._wait_manual_success("previous-manual")
+        await self._start_cooling(25.5)
+        before = self.temperature.sessions()
+        replay = await self._manual_off("previous-manual")
+        self.assertFalse(replay.created)
+        self.assertEqual(replay.command.status, "succeeded")
+        self.assertEqual(self.temperature.sessions(), before)
+
+    async def test_new_reading_reevaluates_the_previous_confirmed_result(self) -> None:
+        await self._start_cooling(25.5)
+        self.environment.add_sample("room-test", 30, 36, 75, "summer", "test")
+        entered, release = self._pause_device_command("targetTemperature", 26)
+        previous = asyncio.create_task(self.temperature.recheck_room("room-test"))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            self.environment.add_sample("room-test", 25, 36, 75, "summer", "test")
+            latest = asyncio.create_task(self.temperature.recheck_room("room-test"))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(previous, latest)
+
+        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        session = self.temperature.sessions()[0]
+        self.assertEqual(session.last_decision["indoorTemperature"], 25.0)

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from app.persistence.environment import SQLiteEnvironmentRepository
 from app.policy import temperature as policy
 
 TERMINAL = {"succeeded", "failed", "timed_out"}
+SUPERSEDED = "手动控制或停止操作已接管，已跳过本次自动温控"
 
 
 class TemperatureSkip(Exception):
@@ -44,6 +46,8 @@ class TemperatureService:
         self._events = events
         self._command_timeout = command_timeout
         self._tasks: set[asyncio.Task] = set()
+        self._operation_locks: dict[str, asyncio.Lock] = {}
+        self._operation_versions: dict[str, int] = {}
 
     async def start(
         self,
@@ -51,6 +55,22 @@ class TemperatureService:
         room_id: str,
         run_id: str,
         strategy: dict[str, object] | None,
+    ) -> dict[str, object]:
+        is_current = self._operation_guard(device.device_id)
+        async with self._operation_lock(device.device_id):
+            self._require_current(is_current)
+            current = self._devices.get(device.device_id)
+            if current is None:
+                raise TemperatureFailure("温控设备不存在")
+            return await self._start(current, room_id, run_id, strategy, is_current)
+
+    async def _start(
+        self,
+        device: DeviceSnapshot,
+        room_id: str,
+        run_id: str,
+        strategy: dict[str, object] | None,
+        is_current: Callable[[], bool],
     ) -> dict[str, object]:
         normalized = policy.normalize_strategy(strategy)
         sample = self._environment.latest_for_room(room_id)
@@ -82,7 +102,8 @@ class TemperatureService:
             bool(device.values.get("power")),
         )
         prefix = f"temp-{uuid4().hex[:12]}"
-        await self._apply_decision(device, calculation.mode, calculation.target_c, decision, prefix)
+        await self._apply_decision(device, calculation.mode, calculation.target_c, decision, prefix, is_current)
+        self._require_current(is_current)
 
         self._environment.end_session_for_device(device.device_id, "启动新的自动温控会话")
         session = self._environment.create_session(
@@ -93,11 +114,12 @@ class TemperatureService:
             calculation.target_c,
             calculation.model_dump(by_alias=True),
         )
-        self._environment.update_session_decision(
+        updated = self._environment.update_session_decision(
             session.id, decision.model_dump(by_alias=True),
         )
-        session = self._environment.active_session_for_device(device.device_id) or session
-        self._publish_session(session, "active")
+        if updated is None:
+            raise TemperatureSkip(SUPERSEDED)
+        self._publish_session(updated, "active")
         return {
             "sessionId": session.id,
             "targetC": session.target_c,
@@ -107,41 +129,47 @@ class TemperatureService:
         }
 
     async def recheck_room(self, room_id: str) -> list[dict[str, object]]:
-        sessions = self._environment.active_sessions(room_id)
-        if not sessions:
-            return []
-        sample = self._environment.latest_for_room(room_id)
         results: list[dict[str, object]] = []
-        for session in sessions:
-            device = self._devices.get(session.device_id)
-            strategy = session.calculation.get("strategy")
-            normalized = policy.normalize_strategy(
-                strategy if isinstance(strategy, dict) else None
-            )
-            current_power = bool(device.values.get("power")) if device is not None else False
-            if (
-                device is None
-                or sample is None
-                or sample.indoor_temperature is None
-                or policy.is_stale(sample.observed_at, int(normalized["freshnessMinutes"]))
-            ):
-                decision = {
-                    "action": "keep",
-                    "desiredPower": current_power,
-                    "currentPower": current_power,
-                    "indoorTemperature": (
-                        sample.indoor_temperature if sample is not None else None
-                    ),
-                    "targetC": session.target_c,
-                    "mode": session.mode,
-                    "reason": "环境读数缺失、过期或设备不存在，保持当前开关状态",
-                    "at": utc_now(),
-                }
-                self._environment.update_session_decision(session.id, decision)
-                self._publish_session(self._session_after_update(session), "active")
-                results.append(decision)
-                continue
+        for session in self._environment.active_sessions(room_id):
+            async with self._operation_lock(session.device_id):
+                current = self._environment.active_session_for_device(session.device_id)
+                if current is None or current.id != session.id:
+                    continue
+                try:
+                    result = await self._recheck_session(current)
+                except TemperatureSkip:
+                    continue
+                if result is not None:
+                    results.append(result)
+        return results
 
+    async def _recheck_session(self, session: TemperatureSession) -> dict[str, object] | None:
+        # 重查在取得设备操作锁后读取确认状态和最新读数。
+        is_current = self._operation_guard(session.device_id)
+        device = self._devices.get(session.device_id)
+        sample = self._environment.latest_for_room(session.room_id)
+        strategy = session.calculation.get("strategy")
+        normalized = policy.normalize_strategy(
+            strategy if isinstance(strategy, dict) else None
+        )
+        current_power = bool(device.values.get("power")) if device is not None else False
+        if (
+            device is None
+            or sample is None
+            or sample.indoor_temperature is None
+            or policy.is_stale(sample.observed_at, int(normalized["freshnessMinutes"]))
+        ):
+            payload = {
+                "action": "keep",
+                "desiredPower": current_power,
+                "currentPower": current_power,
+                "indoorTemperature": sample.indoor_temperature if sample is not None else None,
+                "targetC": session.target_c,
+                "mode": session.mode,
+                "reason": "环境读数缺失、过期或设备不存在，保持当前开关状态",
+                "at": utc_now(),
+            }
+        else:
             decision = policy.decide_power(
                 session.mode, session.target_c, sample.indoor_temperature, current_power,
             )
@@ -154,15 +182,18 @@ class TemperatureService:
                         session.target_c,
                         decision,
                         f"sess-{session.id[:8]}-{uuid4().hex[:6]}",
+                        is_current,
                     )
                 except TemperatureFailure as error:
                     payload["action"] = "keep"
                     payload["desiredPower"] = current_power
                     payload["reason"] = f"{decision.reason}；执行失败：{error.reason}"
-            self._environment.update_session_decision(session.id, payload)
-            self._publish_session(self._session_after_update(session), "active")
-            results.append(payload)
-        return results
+        self._require_current(is_current)
+        updated = self._environment.update_session_decision(session.id, payload)
+        if updated is None:
+            return None
+        self._publish_session(updated, "active")
+        return payload
 
     def schedule_recheck(self, room_id: str) -> None:
         task = asyncio.create_task(self.recheck_room(room_id))
@@ -173,6 +204,7 @@ class TemperatureService:
         return self._environment.active_sessions(room_id)
 
     def end_for_manual(self, device_id: str) -> bool:
+        self._invalidate_operations(device_id)
         session = self._environment.active_session_for_device(device_id)
         if session is None:
             return False
@@ -182,6 +214,7 @@ class TemperatureService:
         return True
 
     async def stop(self, device_id: str, parameters: dict[str, object]) -> dict[str, object]:
+        self._invalidate_operations(device_id)
         power_off = parameters.get("powerOff", True) is not False
         reason = parameters.get("reason")
         end_reason = str(reason) if reason else "场景结束温控会话"
@@ -213,11 +246,12 @@ class TemperatureService:
         mode: str,
         target: float,
         prefix: str,
+        is_current: Callable[[], bool],
     ) -> None:
         if device.values.get("mode") != mode:
-            await self._submit(device, "mode", mode, f"{prefix}-mode")
+            await self._submit(device, "mode", mode, f"{prefix}-mode", is_current)
         if device.values.get("targetTemperature") != target:
-            await self._submit(device, "targetTemperature", target, f"{prefix}-target")
+            await self._submit(device, "targetTemperature", target, f"{prefix}-target", is_current)
 
     async def _apply_decision(
         self,
@@ -226,28 +260,38 @@ class TemperatureService:
         target: float,
         decision,
         prefix: str,
+        is_current: Callable[[], bool],
     ) -> None:
         # 会话期望开启时，先确保空调采用本次会话计算出的模式和目标温度。
         if decision.desired_power:
-            await self._ensure_mode_target(device, mode, target, prefix)
+            await self._ensure_mode_target(device, mode, target, prefix, is_current)
         if decision.action == "keep":
             return
         if decision.action == "turn_on":
-            await self._submit(device, "power", True, f"{prefix}-power")
+            await self._submit(device, "power", True, f"{prefix}-power", is_current)
             return
-        await self._submit(device, "power", False, f"{prefix}-power")
+        await self._submit(device, "power", False, f"{prefix}-power", is_current)
 
-    async def _submit(self, device: DeviceSnapshot, capability: str, value: object,
-                      request_id: str) -> None:
+    async def _submit(
+        self,
+        device: DeviceSnapshot,
+        capability: str,
+        value: object,
+        request_id: str,
+        is_current: Callable[[], bool] | None = None,
+    ) -> None:
+        self._require_current(is_current)
         try:
             result = await self._control.submit(
                 device.device_id,
                 CommandRequest(request_id=request_id, capability=capability, value=value),
                 source="temperature",
+                is_current=is_current,
             )
         except DeviceError as error:
             raise TemperatureFailure(str(error)) from error
         record = await self._wait_command(device.device_id, result.command.request_id)
+        self._require_current(is_current)
         if record is None:
             raise TemperatureFailure("温控命令未找到执行记录")
         if record.status != "succeeded":
@@ -269,9 +313,20 @@ class TemperatureService:
                 return record
             await asyncio.sleep(0.1)
 
-    def _session_after_update(self, session: TemperatureSession) -> TemperatureSession:
-        updated = self._environment.active_session_for_device(session.device_id)
-        return updated or session
+    def _operation_lock(self, device_id: str) -> asyncio.Lock:
+        return self._operation_locks.setdefault(device_id, asyncio.Lock())
+
+    def _operation_guard(self, device_id: str) -> Callable[[], bool]:
+        version = self._operation_versions.get(device_id, 0)
+        return lambda: self._operation_versions.get(device_id, 0) == version
+
+    def _invalidate_operations(self, device_id: str) -> None:
+        self._operation_versions[device_id] = self._operation_versions.get(device_id, 0) + 1
+
+    @staticmethod
+    def _require_current(is_current: Callable[[], bool] | None) -> None:
+        if is_current is not None and not is_current():
+            raise TemperatureSkip(SUPERSEDED)
 
     def _publish_session(
         self,

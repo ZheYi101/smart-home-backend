@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from typing import Protocol
 
 from app.control.events import EventBus
@@ -78,6 +79,8 @@ class DeviceControlService:
         device_id: str,
         request: CommandRequest,
         source: str = "manual",
+        *,
+        is_current: Callable[[], bool] | None = None,
     ) -> CommandSubmit:
         device, _ = self.validate(device_id, request.capability, request.value)
 
@@ -96,7 +99,7 @@ class DeviceControlService:
         if not created:
             return CommandSubmit(command=self._view(record), created=False)
 
-        task = asyncio.create_task(self._run(device, record))
+        task = asyncio.create_task(self._run(device, record, is_current))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return CommandSubmit(command=self._view(record), created=True)
@@ -108,8 +111,16 @@ class DeviceControlService:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
 
-    async def _run(self, device: DeviceSnapshot, record: CommandRecord) -> None:
+    async def _run(
+        self,
+        device: DeviceSnapshot,
+        record: CommandRecord,
+        is_current: Callable[[], bool] | None,
+    ) -> None:
         async with self._lock_for(device.device_id):
+            if is_current is not None and not is_current():
+                self._fail(device.device_id, record.request_id, "failed", "命令已被更新的控制操作取消")
+                return
             self._repository.set_command_status(device.device_id, record.request_id, "running")
             self._publish_command(device.device_id, record.request_id, "running")
             try:
@@ -117,6 +128,9 @@ class DeviceControlService:
                     self._adapter.execute(device, record.capability, record.value),
                     timeout=self._timeout,
                 )
+                if is_current is not None and not is_current():
+                    self._fail(device.device_id, record.request_id, "failed", "命令已被更新的控制操作取消")
+                    return
                 snapshot = self._repository.apply_state(
                     device.device_id, values, command_request_id=record.request_id,
                 )

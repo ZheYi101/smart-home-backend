@@ -144,19 +144,16 @@ class SQLiteEnvironmentRepository:
             """, (utc_now(), json.dumps(calculation, ensure_ascii=False), row["id"]))
             return True
 
-    def update_session_decision(self, session_id: str, decision: dict[str, object]) -> None:
+    def update_session_decision(
+        self, session_id: str, decision: dict[str, object],
+    ) -> TemperatureSession | None:
         with closing(self._database.connect()) as connection, connection:
-            row = connection.execute(
-                "SELECT calculation_json FROM temperature_sessions WHERE id = ?", (session_id,),
-            ).fetchone()
-            if row is None:
-                return
-            calculation = json.loads(row["calculation_json"])
-            calculation["lastDecision"] = decision
-            connection.execute(
-                "UPDATE temperature_sessions SET calculation_json = ? WHERE id = ?",
-                (json.dumps(calculation, ensure_ascii=False), session_id),
-            )
+            updated = connection.execute("""
+                UPDATE temperature_sessions
+                SET calculation_json = json_set(calculation_json, '$.lastDecision', json(?))
+                WHERE id = ? AND ended_at IS NULL
+            """, (json.dumps(decision, ensure_ascii=False), session_id))
+            return self._session_with(connection, session_id) if updated.rowcount else None
 
     def _session_with(self, connection, session_id: str) -> TemperatureSession | None:
         row = connection.execute(SESSION_QUERY + " WHERE ts.id = ?", (session_id,)).fetchone()
