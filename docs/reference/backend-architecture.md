@@ -69,8 +69,9 @@ flowchart TB
 | `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status, capability, value}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
 | `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
 | `POST /api/simulation/devices/{deviceId}/online` · `POST /api/simulation/devices/{deviceId}/fault` | 本机演示用：切换模拟设备在线状态，或注入下一次执行失败和延迟，用于验证离线、失败和确认超时反馈。 |
-| `GET /api/scenes` · `PUT /api/scenes/{sceneId}` | 查看回家、离家、睡眠预设。管理员维护启用状态、条件组和有序动作，保留预设类型。新配置应用于新运行。 |
-| `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` · `GET /api/scenes/{sceneId}/runs` | 提交 `{requestId}`，离家可带 `{context: {confirmedEmpty: true}}` 作为本次手动确认。返回 202 和 `{runId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据，列表返回最近运行。 |
+| `GET /api/scenes` | 查看回家、离家、睡眠预设及自定义场景。 |
+| `POST /api/scenes` · `PUT /api/scenes/{sceneId}` | 创建和配置场景，请求包含 `{name, enabled, conditions, actions}`。创建返回 201，类型为 `custom`。名称去除首尾空白后为 1～80 字符。更新省略 `name` 时沿用原名，类型固定。允许保存空动作列表，执行时记录跳过原因。新配置应用于新运行。 |
+| `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` · `GET /api/scenes/{sceneId}/runs` | 提交 `{requestId}`。需确认家中无人时可带 `{context: {confirmedEmpty: true}}`。返回 202 和 `{runId, sceneId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据，列表返回最近运行。 |
 | `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。未采样的房间也会返回，便于演示注入。 |
 | `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
 | `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |

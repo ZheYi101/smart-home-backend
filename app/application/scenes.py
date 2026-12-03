@@ -7,10 +7,12 @@ from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.domain.devices import CommandRequest, DeviceError, DeviceSnapshot
 from app.domain.scenes import (
+    CreateScene,
     RunScene,
     SaveScene,
     Scene,
     SceneAction,
+    SceneActionInput,
     SceneError,
     SceneRun,
     SceneRunAccepted,
@@ -45,16 +47,14 @@ class ManageScenes:
         scenes = self._scenes.list_scenes()
         result: list[Scene] = []
         for scene in scenes:
-            if scene.actions:
+            if scene.actions or not scene.use_default_actions:
                 result.append(scene)
                 continue
             actions = self._preset_actions(scene)
             if not actions:
                 result.append(scene)
                 continue
-            result.append(
-                self._scenes.save_scene(scene.id, scene.enabled, scene.conditions, actions)
-            )
+            result.append(self._scenes.seed_preset_actions(scene.id, actions))
         return result
 
     def _preset_actions(self, scene: Scene) -> list[SceneAction]:
@@ -103,7 +103,7 @@ class ManageScenes:
                 )
             if curtain is not None:
                 add("device_command", curtain, "opening", 0, delay_ms=1000)
-        else:
+        elif scene.kind == "sleep":
             if light is not None:
                 add("device_command", light, "brightness", 20)
                 add("device_command", light, "colorTemperature", 2700)
@@ -116,11 +116,17 @@ class ManageScenes:
             raise SceneError("SCENE_NOT_FOUND", "场景不存在", 404, sceneId=scene_id)
         return scene
 
+    def create(self, request: CreateScene) -> Scene:
+        actions = [self._validated_action(index, action) for index, action in enumerate(request.actions)]
+        return self._scenes.create_scene(request.name, request.enabled, request.conditions, actions)
+
     def save(self, scene_id: str, request: SaveScene) -> Scene:
         self.get(scene_id)
         actions = [self._validated_action(index, action) for index, action in enumerate(request.actions)]
         try:
-            return self._scenes.save_scene(scene_id, request.enabled, request.conditions, actions)
+            return self._scenes.save_scene(
+                scene_id, request.enabled, request.conditions, actions, name=request.name,
+            )
         except KeyError:
             raise SceneError("SCENE_NOT_FOUND", "场景不存在", 404, sceneId=scene_id) from None
 
@@ -169,7 +175,7 @@ class ManageScenes:
         if scene.conditions.require_confirmed_empty:
             confirmed = run.context.get("confirmedEmpty") is True
             if not confirmed:
-                return "未确认家中无人，已跳过本次离家场景"
+                return "未确认家中无人，已跳过本次场景"
         if scene.conditions.require_any_device_online:
             devices = [self._devices.get(action.device_id) for action in scene.actions]
             if not any(device is not None and device.online for device in devices):
@@ -288,7 +294,7 @@ class ManageScenes:
             details["calculation"] = error.calculation.model_dump(by_alias=True)
         return details
 
-    def _validated_action(self, position: int, action) -> SceneAction:
+    def _validated_action(self, position: int, action: SceneActionInput) -> SceneAction:
         device = self._devices.get(action.device_id)
         if device is None:
             raise SceneError(

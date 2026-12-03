@@ -5,6 +5,7 @@ from app.application.scenes import ManageScenes
 from app.application.temperature import TemperatureService
 from app.domain.environment import TemperatureSessionList
 from app.domain.scenes import (
+    CreateScene,
     RunScene,
     SaveScene,
     Scene,
@@ -28,6 +29,10 @@ def build_scene_router(scenes: ManageScenes, temperature: TemperatureService) ->
     @router.get("/scenes")
     def list_scenes() -> SceneList:
         return SceneList(items=scenes.list())
+
+    @router.post("/scenes", status_code=status.HTTP_201_CREATED)
+    def create_scene(request: CreateScene) -> Scene:
+        return scenes.create(request)
 
     @router.put("/scenes/{sceneId}")
     def save_scene(sceneId: str, request: SaveScene) -> Scene:

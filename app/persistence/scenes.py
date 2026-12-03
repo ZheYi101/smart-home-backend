@@ -17,7 +17,7 @@ from app.domain.scenes import (
 from app.persistence.sqlite import SQLiteDatabase
 
 SCENE_QUERY = """
-    SELECT id, kind, name, enabled, conditions_json, updated_at
+    SELECT id, kind, name, enabled, conditions_json, updated_at, use_default_actions
     FROM scenes
 """
 
@@ -32,7 +32,9 @@ ACTION_QUERY = """
 
 RUN_QUERY = """
     SELECT r.id, r.scene_id, r.request_id, r.status, r.version, r.context_json,
-           r.reason, r.created_at, r.finished_at, s.name AS scene_name, s.kind AS scene_kind
+           r.reason, r.created_at, r.finished_at,
+           coalesce(json_extract(r.config_snapshot_json, '$.name'), s.name) AS scene_name,
+           s.kind AS scene_kind
     FROM scene_runs AS r
     JOIN scenes AS s ON s.id = r.scene_id
 """
@@ -46,7 +48,8 @@ class SQLiteSceneRepository:
         with closing(self._database.connect()) as connection:
             rows = connection.execute(
                 SCENE_QUERY + """
-                ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'away' THEN 1 ELSE 2 END, id
+                ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'away' THEN 1 WHEN 'sleep' THEN 2 ELSE 3 END,
+                         name COLLATE NOCASE, id
                 """
             ).fetchall()
             return [self._scene_with(connection, row) for row in rows]
@@ -58,6 +61,12 @@ class SQLiteSceneRepository:
     def _get_scene_with(self, connection, scene_id: str) -> Scene | None:
         row = connection.execute(SCENE_QUERY + " WHERE id = ?", (scene_id,)).fetchone()
         return None if row is None else self._scene_with(connection, row)
+
+    def _require_scene_with(self, connection, scene_id: str) -> Scene:
+        scene = self._get_scene_with(connection, scene_id)
+        if scene is None:
+            raise KeyError(scene_id)
+        return scene
 
     def _scene_with(self, connection, row) -> Scene:
         actions = connection.execute(
@@ -72,7 +81,24 @@ class SQLiteSceneRepository:
             conditions=SceneConditions.model_validate(json.loads(row["conditions_json"])),
             actions=[_action(action) for action in actions],
             updated_at=row["updated_at"],
+            use_default_actions=bool(row["use_default_actions"]),
         )
+
+    def create_scene(
+        self,
+        name: str,
+        enabled: bool,
+        conditions: SceneConditions,
+        actions: list[SceneAction],
+    ) -> Scene:
+        scene_id = uuid4().hex
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("""
+                INSERT INTO scenes (id, kind, name, enabled, conditions_json, updated_at)
+                VALUES (?, 'custom', ?, ?, ?, ?)
+            """, (scene_id, name, enabled, conditions.model_dump_json(by_alias=True), utc_now()))
+            self._insert_actions(connection, scene_id, actions)
+            return self._require_scene_with(connection, scene_id)
 
     def save_scene(
         self,
@@ -80,43 +106,54 @@ class SQLiteSceneRepository:
         enabled: bool,
         conditions: SceneConditions,
         actions: list[SceneAction],
+        *,
+        name: str | None = None,
     ) -> Scene:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            if connection.execute("SELECT 1 FROM scenes WHERE id = ?", (scene_id,)).fetchone() is None:
-                raise KeyError(scene_id)
-            connection.execute("""
-                UPDATE scenes SET enabled = ?, conditions_json = ?, updated_at = ?
+            updated = connection.execute("""
+                UPDATE scenes SET name = coalesce(?, name), enabled = ?, conditions_json = ?,
+                                  updated_at = ?, use_default_actions = 0
                 WHERE id = ?
             """, (
-                1 if enabled else 0,
+                name,
+                enabled,
                 conditions.model_dump_json(by_alias=True),
                 utc_now(),
                 scene_id,
             ))
+            if updated.rowcount == 0:
+                raise KeyError(scene_id)
             connection.execute("DELETE FROM scene_actions WHERE scene_id = ?", (scene_id,))
-            for position, action in enumerate(actions):
-                parameters = dict(action.parameters)
-                if action.action_type == "device_command":
-                    parameters["value"] = action.value
-                connection.execute("""
-                    INSERT INTO scene_actions
-                        (scene_id, position, action_type, device_id, capability_key,
-                         delay_ms, parameters_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    scene_id,
-                    position,
-                    action.action_type,
-                    action.device_id,
-                    action.capability,
-                    action.delay_ms,
-                    json.dumps(parameters, ensure_ascii=False),
-                ))
-            scene = self._get_scene_with(connection, scene_id)
-            if scene is None:
-                raise RuntimeError("场景保存后未找到记录")
-            return scene
+            self._insert_actions(connection, scene_id, actions)
+            return self._require_scene_with(connection, scene_id)
+
+    def seed_preset_actions(self, scene_id: str, actions: list[SceneAction]) -> Scene:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute("""
+                UPDATE scenes SET updated_at = ?
+                WHERE id = ? AND use_default_actions = 1
+                  AND NOT EXISTS (SELECT 1 FROM scene_actions WHERE scene_id = ?)
+            """, (utc_now(), scene_id, scene_id))
+            if updated.rowcount:
+                self._insert_actions(connection, scene_id, actions)
+            return self._require_scene_with(connection, scene_id)
+
+    @staticmethod
+    def _insert_actions(connection: sqlite3.Connection, scene_id: str, actions: list[SceneAction]) -> None:
+        for position, action in enumerate(actions):
+            parameters = dict(action.parameters)
+            if action.action_type == "device_command":
+                parameters["value"] = action.value
+            connection.execute("""
+                INSERT INTO scene_actions
+                    (scene_id, position, action_type, device_id, capability_key, delay_ms, parameters_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                scene_id, position, action.action_type, action.device_id, action.capability,
+                action.delay_ms, json.dumps(parameters, ensure_ascii=False),
+            ))
 
     def create_run(
         self,
