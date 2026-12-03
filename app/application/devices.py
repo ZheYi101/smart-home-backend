@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.devices.simulator import SimulatedDeviceAdapter
@@ -20,11 +22,13 @@ class ManageDevices:
         control: DeviceControlService,
         adapter: SimulatedDeviceAdapter,
         events: EventBus,
+        on_manual_command: Callable[[str], None] | None = None,
     ) -> None:
         self._repository = repository
         self._control = control
         self._adapter = adapter
         self._events = events
+        self._on_manual_command = on_manual_command
 
     def list(
         self,
@@ -61,7 +65,10 @@ class ManageDevices:
         return HistoryView(items=self._repository.history(device_id, from_iso, to_iso, limit))
 
     async def submit(self, device_id: str, request: CommandRequest) -> CommandSubmit:
-        return await self._control.submit(device_id, request)
+        result = await self._control.submit(device_id, request)
+        if self._on_manual_command is not None:
+            self._on_manual_command(device_id)
+        return result
 
     def set_online(self, device_id: str, online: bool) -> DeviceSnapshot:
         self.snapshot(device_id)

@@ -8,6 +8,7 @@ MIGRATIONS = (
     MIGRATION_DIR / "002-home-layout.sql",
     MIGRATION_DIR / "003-catalog-metadata.sql",
     MIGRATION_DIR / "004-device-demo.sql",
+    MIGRATION_DIR / "005-scenes-environment.sql",
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
