@@ -3,15 +3,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.application.layout import (
+    CreateDeviceType,
+    CreateFurnitureType,
     CreateHome,
+    DeviceType,
+    ExportItems,
     FloorView,
     FurnitureType,
     HomeView,
+    ImportItems,
     LayoutError,
     LayoutModel,
     ManageLayout,
     MoveItem,
+    SaveDeviceType,
     SaveFloor,
+    SaveFurnitureType,
     SaveHome,
 )
 
@@ -22,6 +29,10 @@ class FloorList(LayoutModel):
 
 class FurnitureCatalog(LayoutModel):
     items: list[FurnitureType]
+
+
+class DeviceTypeCatalog(LayoutModel):
+    items: list[DeviceType]
 
 
 async def layout_error(_: Request, error: LayoutError) -> JSONResponse:
@@ -69,8 +80,36 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def move_item(floorId: str, itemId: str, request: MoveItem) -> FloorView:
         return layout.move_item(floorId, itemId, request)
 
+    @router.get("/floors/{floorId}/items/export")
+    def export_items(floorId: str) -> ExportItems:
+        return layout.export_items(floorId)
+
+    @router.post("/floors/{floorId}/items/import")
+    def import_items(floorId: str, request: ImportItems) -> FloorView:
+        return layout.import_items(floorId, request)
+
     @router.get("/furniture-types")
     def list_furniture_types() -> FurnitureCatalog:
         return FurnitureCatalog(items=layout.furniture_types())
+
+    @router.post("/furniture-types", status_code=status.HTTP_201_CREATED)
+    def create_furniture_type(request: CreateFurnitureType) -> FurnitureType:
+        return layout.create_furniture_type(request)
+
+    @router.put("/furniture-types/{typeId}")
+    def update_furniture_type(typeId: str, request: SaveFurnitureType) -> FurnitureType:
+        return layout.update_furniture_type(typeId, request)
+
+    @router.get("/device-types")
+    def list_device_types() -> DeviceTypeCatalog:
+        return DeviceTypeCatalog(items=layout.device_types())
+
+    @router.post("/device-types", status_code=status.HTTP_201_CREATED)
+    def create_device_type(request: CreateDeviceType) -> DeviceType:
+        return layout.create_device_type(request)
+
+    @router.put("/device-types/{typeId}")
+    def update_device_type(typeId: str, request: SaveDeviceType) -> DeviceType:
+        return layout.update_device_type(typeId, request)
 
     return router

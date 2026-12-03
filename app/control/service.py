@@ -1,0 +1,180 @@
+import asyncio
+from typing import Protocol
+
+from app.control.events import EventBus
+from app.devices.simulator import DeviceFailureError, DeviceOfflineError, SimulatedDeviceAdapter
+from app.domain.devices import (
+    CommandRecord,
+    CommandRequest,
+    CommandSubmit,
+    CommandView,
+    DeviceError,
+    DeviceSnapshot,
+)
+
+
+class DeviceRepository(Protocol):
+    def get(self, device_id: str) -> DeviceSnapshot | None: ...
+
+    def capability(self, device_id: str, capability: str) -> dict | None: ...
+
+    def command(self, device_id: str, request_id: str) -> CommandRecord | None: ...
+
+    def create_command(
+        self, device_id: str, request_id: str, capability: str, value: object
+    ) -> tuple[CommandRecord, bool]: ...
+
+    def set_command_status(
+        self, device_id: str, request_id: str, status: str, reason: str | None = None
+    ) -> None: ...
+
+    def apply_state(
+        self, device_id: str, values: dict[str, object], command_request_id: str | None = None
+    ) -> DeviceSnapshot: ...
+
+
+class DeviceControlService:
+    def __init__(
+        self,
+        repository: DeviceRepository,
+        adapter: SimulatedDeviceAdapter,
+        events: EventBus,
+        timeout_seconds: float = 3.0,
+    ) -> None:
+        self._repository = repository
+        self._adapter = adapter
+        self._events = events
+        self._timeout = timeout_seconds
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    async def submit(self, device_id: str, request: CommandRequest) -> CommandSubmit:
+        device = self._repository.get(device_id)
+        if device is None:
+            raise DeviceError("DEVICE_NOT_FOUND", "设备不存在", 404, deviceId=device_id)
+        capability = self._repository.capability(device_id, request.capability)
+        if capability is None:
+            raise DeviceError("UNKNOWN_CAPABILITY", "设备不支持该能力", 422,
+                              capability=request.capability)
+        if not capability["writable"]:
+            raise DeviceError("CAPABILITY_READ_ONLY", "该能力只读", 422,
+                              capability=request.capability)
+        self._validate_value(capability, request.value)
+
+        existing = self._repository.command(device_id, request.request_id)
+        if existing is not None:
+            self._require_same_intent(existing, request)
+            return CommandSubmit(command=self._view(existing), created=False)
+
+        if not device.online:
+            raise DeviceError("DEVICE_OFFLINE", "设备离线，无法下发命令", 409, deviceId=device_id)
+
+        record, created = self._repository.create_command(
+            device_id, request.request_id, request.capability, request.value,
+        )
+        self._require_same_intent(record, request)
+        if not created:
+            return CommandSubmit(command=self._view(record), created=False)
+
+        task = asyncio.create_task(self._run(device, record))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return CommandSubmit(command=self._view(record), created=True)
+
+    async def shutdown(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    async def _run(self, device: DeviceSnapshot, record: CommandRecord) -> None:
+        async with self._lock_for(device.device_id):
+            self._repository.set_command_status(device.device_id, record.request_id, "running")
+            self._publish_command(device.device_id, record.request_id, "running")
+            try:
+                values = await asyncio.wait_for(
+                    self._adapter.execute(device, record.capability, record.value),
+                    timeout=self._timeout,
+                )
+                snapshot = self._repository.apply_state(
+                    device.device_id, values, command_request_id=record.request_id,
+                )
+                self._repository.set_command_status(device.device_id, record.request_id, "succeeded")
+                self._events.publish("device.state", snapshot.model_dump(by_alias=True))
+                self._publish_command(device.device_id, record.request_id, "succeeded")
+            except asyncio.TimeoutError:
+                self._fail(device.device_id, record.request_id, "timed_out", "设备确认超时")
+            except DeviceOfflineError:
+                self._fail(device.device_id, record.request_id, "failed", "设备离线")
+            except DeviceFailureError as error:
+                self._fail(device.device_id, record.request_id, "failed", str(error))
+            except Exception as error:  # noqa: BLE001 - command failures must be recorded
+                self._fail(device.device_id, record.request_id, "failed", f"执行失败：{error}")
+
+    def _lock_for(self, device_id: str) -> asyncio.Lock:
+        lock = self._locks.get(device_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[device_id] = lock
+        return lock
+
+    def _fail(self, device_id: str, request_id: str, status: str, reason: str) -> None:
+        self._repository.set_command_status(device_id, request_id, status, reason)
+        self._publish_command(device_id, request_id, status, reason)
+
+    def _publish_command(
+        self,
+        device_id: str,
+        request_id: str,
+        status: str,
+        reason: str | None = None,
+    ) -> None:
+        data: dict[str, object] = {
+            "requestId": request_id,
+            "deviceId": device_id,
+            "status": status,
+        }
+        if reason is not None:
+            data["reason"] = reason
+        self._events.publish("device.command", data)
+
+    @staticmethod
+    def _view(record: CommandRecord) -> CommandView:
+        return CommandView(
+            request_id=record.request_id,
+            device_id=record.device_id,
+            status=record.status,
+            capability=record.capability,
+            value=record.value,
+            reason=record.reason,
+        )
+
+    @staticmethod
+    def _require_same_intent(record: CommandRecord, request: CommandRequest) -> None:
+        if record.capability != request.capability or record.value != request.value:
+            raise DeviceError("REQUEST_ID_CONFLICT", "同一请求标识不能携带不同意图", 409,
+                              requestId=request.request_id)
+
+    @staticmethod
+    def _validate_value(capability: dict, value: object) -> None:
+        value_type = capability["value_type"]
+        if value_type == "boolean":
+            if not isinstance(value, bool):
+                raise DeviceError("INVALID_CAPABILITY_VALUE", "布尔能力必须是 true 或 false", 422,
+                                  capability=capability["key"])
+            return
+        if value_type == "number":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise DeviceError("INVALID_CAPABILITY_VALUE", "数值能力必须是数字", 422,
+                                  capability=capability["key"])
+            minimum = capability.get("minimum")
+            maximum = capability.get("maximum")
+            if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+                raise DeviceError("INVALID_CAPABILITY_VALUE", "数值能力超出范围", 422,
+                                  capability=capability["key"], minimum=minimum, maximum=maximum)
+            return
+        options = capability.get("options") or []
+        if not isinstance(value, str) or value not in options:
+            raise DeviceError("INVALID_CAPABILITY_VALUE", "枚举能力值不在候选项中", 422,
+                              capability=capability["key"], options=options)

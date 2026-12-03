@@ -5,7 +5,19 @@ import json
 from sqlite3 import Connection, Row
 from uuid import uuid4
 
-from app.application.layout import FloorLayout, FurnitureType, HomeLayout, Item, LayoutError, Point, Room, Wall
+from app.application.layout import (
+    DeviceCapability,
+    DeviceType,
+    DeviceTypeUsage,
+    FloorLayout,
+    FurnitureType,
+    HomeLayout,
+    Item,
+    LayoutError,
+    Point,
+    Room,
+    Wall,
+)
 from app.persistence.sqlite import SQLiteDatabase
 
 
@@ -36,10 +48,227 @@ class SQLiteLayoutRepository:
     def furniture_types(self) -> list[FurnitureType]:
         with closing(self._database.connect()) as connection:
             rows = connection.execute("""
-                SELECT id, name, category, width_cm, depth_cm, height_cm, icon_ref, image_ref, device_type_id
+                SELECT id, name, category, width_cm, depth_cm, height_cm, icon_ref, image_ref,
+                       config_schema_json, device_type_id
                 FROM furniture_types ORDER BY category, name, id
             """)
-            return [FurnitureType(**dict(row)) for row in rows]
+            return [self._furniture_type(row) for row in rows]
+
+    @staticmethod
+    def _furniture_type(row: Row) -> FurnitureType:
+        return FurnitureType(
+            id=row["id"],
+            name=row["name"],
+            category=row["category"],
+            width_cm=row["width_cm"],
+            depth_cm=row["depth_cm"],
+            height_cm=row["height_cm"],
+            icon_ref=row["icon_ref"],
+            image_ref=row["image_ref"],
+            config_schema=json.loads(row["config_schema_json"]),
+            device_type_id=row["device_type_id"],
+        )
+
+    def furniture_type(self, type_id: str) -> FurnitureType | None:
+        with closing(self._database.connect()) as connection:
+            row = connection.execute("""
+                SELECT id, name, category, width_cm, depth_cm, height_cm, icon_ref, image_ref,
+                       config_schema_json, device_type_id
+                FROM furniture_types WHERE id = ?
+            """, (type_id,)).fetchone()
+            return None if row is None else self._furniture_type(row)
+
+    def save_furniture_type(self, furniture_type: FurnitureType) -> None:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            conflict = connection.execute(
+                "SELECT id FROM furniture_types WHERE name = ? AND id <> ?",
+                (furniture_type.name, furniture_type.id),
+            ).fetchone()
+            if conflict is not None:
+                raise LayoutError("FURNITURE_TYPE_NAME_EXISTS", "家具模板名称已存在", 409,
+                                  name=furniture_type.name)
+            if furniture_type.device_type_id is not None:
+                device_type = connection.execute(
+                    "SELECT 1 FROM device_types WHERE id = ?", (furniture_type.device_type_id,)
+                ).fetchone()
+                if device_type is None:
+                    raise LayoutError("UNKNOWN_DEVICE_TYPE", "设备类型不存在", 422,
+                                      typeId=furniture_type.device_type_id)
+            existing = connection.execute(
+                "SELECT device_type_id FROM furniture_types WHERE id = ?", (furniture_type.id,)
+            ).fetchone()
+            if existing is not None and existing["device_type_id"] != furniture_type.device_type_id:
+                used = connection.execute("""
+                    SELECT 1 FROM items WHERE furniture_type_id = ? AND archived_at IS NULL LIMIT 1
+                """, (furniture_type.id,)).fetchone()
+                if used is not None:
+                    raise LayoutError("FURNITURE_TYPE_IN_USE", "已有物品使用该模板，不能修改设备类型",
+                                      409, typeId=furniture_type.id)
+            connection.execute("""
+                INSERT INTO furniture_types
+                    (id, name, category, width_cm, depth_cm, height_cm, icon_ref, image_ref,
+                     config_schema_json, device_type_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category,
+                    width_cm=excluded.width_cm, depth_cm=excluded.depth_cm, height_cm=excluded.height_cm,
+                    icon_ref=excluded.icon_ref, image_ref=excluded.image_ref,
+                    config_schema_json=excluded.config_schema_json, device_type_id=excluded.device_type_id
+            """, (
+                furniture_type.id, furniture_type.name, furniture_type.category,
+                furniture_type.width_cm, furniture_type.depth_cm, furniture_type.height_cm,
+                furniture_type.icon_ref, furniture_type.image_ref,
+                furniture_type.config_schema.model_dump_json(by_alias=True, exclude_none=True),
+                furniture_type.device_type_id,
+            ))
+
+    def device_types(self) -> list[DeviceType]:
+        with closing(self._database.connect()) as connection:
+            rows = connection.execute("""
+                SELECT dt.id AS device_type_id, dt.name AS device_name,
+                       dc.capability_key, dc.value_type, dc.writable, dc.unit,
+                       dc.constraints_json, dc.default_json
+                FROM device_types AS dt
+                LEFT JOIN device_capabilities AS dc ON dc.device_type_id = dt.id
+                ORDER BY dt.name, dt.id, dc.capability_key
+            """)
+            grouped: dict[str, dict] = {}
+            for row in rows:
+                entry = grouped.setdefault(row["device_type_id"], {
+                    "name": row["device_name"],
+                    "capabilities": [],
+                })
+                if row["capability_key"] is not None:
+                    entry["capabilities"].append(self._capability(row))
+            return [
+                DeviceType(id=type_id, name=entry["name"], capabilities=entry["capabilities"])
+                for type_id, entry in grouped.items()
+            ]
+
+    def device_type(self, type_id: str) -> DeviceType | None:
+        with closing(self._database.connect()) as connection:
+            type_row = connection.execute(
+                "SELECT id, name FROM device_types WHERE id = ?", (type_id,)
+            ).fetchone()
+            if type_row is None:
+                return None
+            rows = connection.execute("""
+                SELECT device_type_id, capability_key, value_type, writable, unit,
+                       constraints_json, default_json
+                FROM device_capabilities WHERE device_type_id = ? ORDER BY capability_key
+            """, (type_id,))
+            return DeviceType(id=type_id, name=type_row["name"],
+                              capabilities=[self._capability(row) for row in rows])
+
+    @staticmethod
+    def _capability(row: Row) -> DeviceCapability:
+        constraints = json.loads(row["constraints_json"])
+        return DeviceCapability(
+            key=row["capability_key"],
+            value_type=row["value_type"],
+            writable=bool(row["writable"]),
+            unit=row["unit"],
+            minimum=constraints.get("min"),
+            maximum=constraints.get("max"),
+            options=constraints.get("options"),
+            default_value=json.loads(row["default_json"]),
+        )
+
+    def device_type_usage(self, type_id: str) -> DeviceTypeUsage:
+        with closing(self._database.connect()) as connection:
+            states = [
+                json.loads(row["state_json"])
+                for row in connection.execute("""
+                    SELECT state_json FROM devices
+                    WHERE device_type_id = ? AND archived_at IS NULL
+                """, (type_id,))
+            ]
+            scene_keys = [
+                row["capability_key"]
+                for row in connection.execute("""
+                    SELECT DISTINCT sa.capability_key
+                    FROM scene_actions AS sa
+                    JOIN devices AS d ON d.id = sa.device_id
+                    WHERE d.device_type_id = ? AND sa.capability_key IS NOT NULL
+                """, (type_id,))
+            ]
+            return DeviceTypeUsage(states=states, scene_keys=scene_keys)
+
+    def save_device_type(self, device_type: DeviceType) -> None:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            conflict = connection.execute(
+                "SELECT id FROM device_types WHERE name = ? AND id <> ?",
+                (device_type.name, device_type.id),
+            ).fetchone()
+            if conflict is not None:
+                raise LayoutError("DEVICE_TYPE_NAME_EXISTS", "设备类型名称已存在", 409,
+                                  name=device_type.name)
+            connection.execute("""
+                INSERT INTO device_types (id, name) VALUES (?, ?)
+                ON CONFLICT(id) DO UPDATE SET name=excluded.name
+            """, (device_type.id, device_type.name))
+            existing_keys = {
+                row["capability_key"]
+                for row in connection.execute(
+                    "SELECT capability_key FROM device_capabilities WHERE device_type_id = ?",
+                    (device_type.id,),
+                )
+            }
+            new_keys = {capability.key for capability in device_type.capabilities}
+            for key in existing_keys - new_keys:
+                connection.execute(
+                    "DELETE FROM device_capabilities WHERE device_type_id = ? AND capability_key = ?",
+                    (device_type.id, key),
+                )
+            for capability in device_type.capabilities:
+                constraints: dict = {}
+                if capability.minimum is not None:
+                    constraints["min"] = capability.minimum
+                if capability.maximum is not None:
+                    constraints["max"] = capability.maximum
+                if capability.options is not None:
+                    constraints["options"] = capability.options
+                connection.execute("""
+                    INSERT INTO device_capabilities
+                        (device_type_id, capability_key, value_type, writable, unit,
+                         constraints_json, default_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_type_id, capability_key) DO UPDATE SET
+                        value_type=excluded.value_type, writable=excluded.writable,
+                        unit=excluded.unit, constraints_json=excluded.constraints_json,
+                        default_json=excluded.default_json
+                """, (
+                    device_type.id, capability.key, capability.value_type,
+                    1 if capability.writable else 0, capability.unit,
+                    json.dumps(constraints, ensure_ascii=False),
+                    json.dumps(capability.default_value, ensure_ascii=False),
+                ))
+            defaults = {capability.key: capability.default_value
+                        for capability in device_type.capabilities}
+            now = datetime.now(UTC).isoformat(timespec="milliseconds")
+            devices = connection.execute("""
+                SELECT id, state_json FROM devices
+                WHERE device_type_id = ? AND archived_at IS NULL
+            """, (device_type.id,)).fetchall()
+            for device in devices:
+                state = json.loads(device["state_json"])
+                changed = False
+                for key, default in defaults.items():
+                    if key not in state:
+                        state[key] = default
+                        changed = True
+                if changed:
+                    connection.execute("""
+                        UPDATE devices SET state_json = ?, version = version + 1, updated_at = ?
+                        WHERE id = ?
+                    """, (json.dumps(state, ensure_ascii=False), now, device["id"]))
+
+    def item_exists(self, item_id: str) -> bool:
+        with closing(self._database.connect()) as connection:
+            return connection.execute(
+                "SELECT 1 FROM items WHERE id = ?", (item_id,)
+            ).fetchone() is not None
 
     def _read(self, connection: Connection) -> HomeLayout | None:
         home = connection.execute("SELECT * FROM homes").fetchone()
@@ -164,7 +393,8 @@ class SQLiteLayoutRepository:
             """, (device_type_id,))
             state = {row["capability_key"]: json.loads(row["default_json"]) for row in capabilities}
             connection.execute("""
-                INSERT INTO devices (id, item_id, device_type_id, state_json, updated_at) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO devices (id, item_id, device_type_id, online, state_json, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?)
             """, (uuid4().hex, item.id, device_type_id, json.dumps(state), now))
 
     @staticmethod

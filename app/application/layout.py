@@ -2,7 +2,7 @@ from collections.abc import Callable, Iterable
 from itertools import combinations
 import json
 from math import isfinite
-from typing import Annotated, Protocol
+from typing import Annotated, Any, Literal, Protocol
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, field_validator
@@ -17,6 +17,7 @@ class LayoutModel(BaseModel):
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Name = Identifier
+NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200_000)]
 PositiveCm = Annotated[FiniteFloat, Field(gt=0)]
 Revision = Annotated[int, Field(ge=0)]
 
@@ -67,16 +68,54 @@ class Item(LayoutModel):
         return value
 
 
+class ConfigProperty(LayoutModel):
+    key: Identifier
+    label: Name
+    type: Literal["string", "number", "boolean", "enum", "color"]
+    default: Any = None
+    unit: str | None = None
+    minimum: FiniteFloat | None = None
+    maximum: FiniteFloat | None = None
+    options: list[str] | None = None
+
+
+class ConfigSchema(LayoutModel):
+    properties: list[ConfigProperty] = Field(default_factory=list)
+
+
 class FurnitureType(LayoutModel):
     id: Identifier
     name: Name
-    category: str
+    category: Identifier
     width_cm: PositiveCm
     depth_cm: PositiveCm
     height_cm: PositiveCm
-    icon_ref: str
-    image_ref: str
+    icon_ref: NonEmptyText
+    image_ref: NonEmptyText
+    config_schema: ConfigSchema = Field(default_factory=ConfigSchema)
     device_type_id: Identifier | None
+
+
+class DeviceCapability(LayoutModel):
+    key: Identifier
+    value_type: Literal["boolean", "number", "enum"]
+    writable: bool = True
+    unit: str | None = None
+    minimum: FiniteFloat | None = None
+    maximum: FiniteFloat | None = None
+    options: list[str] | None = None
+    default_value: Any
+
+
+class DeviceType(LayoutModel):
+    id: Identifier
+    name: Name
+    capabilities: list[DeviceCapability]
+
+
+class DeviceTypeUsage(LayoutModel):
+    states: list[dict]
+    scene_keys: list[str]
 
 
 class LayoutContents(LayoutModel):
@@ -116,6 +155,44 @@ class MoveItem(LayoutModel):
     x_cm: FiniteFloat
     y_cm: FiniteFloat
     z_cm: FiniteFloat | None = None
+
+
+class ExportItems(LayoutModel):
+    format_version: Literal[1]
+    source_floor_id: Identifier
+    items: list[Item]
+
+
+class ImportItems(LayoutModel):
+    revision: Revision
+    home_revision: Revision
+    format_version: Literal[1]
+    items: Annotated[list[Item], Field(min_length=1)]
+
+
+class SaveFurnitureType(LayoutModel):
+    name: Name
+    category: Identifier
+    width_cm: PositiveCm
+    depth_cm: PositiveCm
+    height_cm: PositiveCm
+    icon_ref: NonEmptyText
+    image_ref: NonEmptyText
+    config_schema: ConfigSchema = Field(default_factory=ConfigSchema)
+    device_type_id: Identifier | None = None
+
+
+class CreateFurnitureType(SaveFurnitureType):
+    id: Identifier | None = None
+
+
+class SaveDeviceType(LayoutModel):
+    name: Name
+    capabilities: Annotated[list[DeviceCapability], Field(min_length=1)]
+
+
+class CreateDeviceType(SaveDeviceType):
+    id: Identifier | None = None
 
 
 class CreateHome(LayoutModel):
@@ -167,6 +244,20 @@ class LayoutRepository(Protocol):
 
     def furniture_types(self) -> list[FurnitureType]: ...
 
+    def furniture_type(self, type_id: str) -> FurnitureType | None: ...
+
+    def save_furniture_type(self, furniture_type: FurnitureType) -> None: ...
+
+    def device_types(self) -> list[DeviceType]: ...
+
+    def device_type(self, type_id: str) -> DeviceType | None: ...
+
+    def device_type_usage(self, type_id: str) -> DeviceTypeUsage: ...
+
+    def save_device_type(self, device_type: DeviceType) -> None: ...
+
+    def item_exists(self, item_id: str) -> bool: ...
+
 
 def require_home(home: HomeLayout | None) -> HomeLayout:
     if home is None:
@@ -205,6 +296,81 @@ def require_unique(ids: Iterable[str], kind: str) -> None:
         if identifier in seen:
             raise LayoutError("DUPLICATE_ID", "同类对象不能重复使用同一标识", entity=kind, id=identifier)
         seen.add(identifier)
+
+
+def check_config_schema(schema: ConfigSchema) -> None:
+    keys = [prop.key for prop in schema.properties]
+    if len(keys) != len(set(keys)):
+        raise LayoutError("DUPLICATE_CONFIG_KEY", "家具属性键不能重复")
+    for prop in schema.properties:
+        details = {"key": prop.key}
+        if prop.type == "enum":
+            if not prop.options:
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "枚举属性必须提供选项", **details)
+            if len(prop.options) != len(set(prop.options)):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "枚举选项不能重复", **details)
+            if prop.default is not None and prop.default not in prop.options:
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "枚举默认值必须属于选项", **details)
+        elif prop.type == "number":
+            if prop.default is not None and (isinstance(prop.default, bool)
+                                             or not isinstance(prop.default, (int, float))):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "数值默认值必须是数字", **details)
+            if prop.minimum is not None and prop.maximum is not None and prop.minimum > prop.maximum:
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "数值范围最小值不能大于最大值", **details)
+            if (prop.default is not None
+                    and ((prop.minimum is not None and prop.default < prop.minimum)
+                         or (prop.maximum is not None and prop.default > prop.maximum))):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "数值默认值超出范围", **details)
+        elif prop.type == "boolean":
+            if prop.default is not None and not isinstance(prop.default, bool):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "布尔默认值必须是 true 或 false", **details)
+        elif prop.default is not None and not isinstance(prop.default, str):
+            raise LayoutError("INVALID_CONFIG_SCHEMA", "文本默认值必须是字符串", **details)
+
+
+def check_device_capabilities(capabilities: list[DeviceCapability]) -> None:
+    keys = [capability.key for capability in capabilities]
+    if len(keys) != len(set(keys)):
+        raise LayoutError("DUPLICATE_CAPABILITY", "设备能力键不能重复")
+    for capability in capabilities:
+        details = {"capability": capability.key}
+        if capability.value_type == "boolean":
+            if not isinstance(capability.default_value, bool):
+                raise LayoutError("INVALID_CAPABILITY", "布尔能力默认值必须是 true 或 false", **details)
+            if capability.minimum is not None or capability.maximum is not None or capability.options:
+                raise LayoutError("INVALID_CAPABILITY", "布尔能力不能配置范围或选项", **details)
+        elif capability.value_type == "number":
+            if (isinstance(capability.default_value, bool)
+                    or not isinstance(capability.default_value, (int, float))):
+                raise LayoutError("INVALID_CAPABILITY", "数值能力默认值必须是数字", **details)
+            if (capability.minimum is not None and capability.maximum is not None
+                    and capability.minimum > capability.maximum):
+                raise LayoutError("INVALID_CAPABILITY", "数值能力范围最小值不能大于最大值", **details)
+            if capability.options:
+                raise LayoutError("INVALID_CAPABILITY", "数值能力不能配置选项", **details)
+            if ((capability.minimum is not None and capability.default_value < capability.minimum)
+                    or (capability.maximum is not None and capability.default_value > capability.maximum)):
+                raise LayoutError("INVALID_CAPABILITY", "数值能力默认值超出范围", **details)
+        else:
+            if not capability.options:
+                raise LayoutError("INVALID_CAPABILITY", "枚举能力必须提供选项", **details)
+            if len(capability.options) != len(set(capability.options)):
+                raise LayoutError("INVALID_CAPABILITY", "枚举选项不能重复", **details)
+            if capability.default_value not in capability.options:
+                raise LayoutError("INVALID_CAPABILITY", "枚举默认值必须属于选项", **details)
+            if capability.minimum is not None or capability.maximum is not None:
+                raise LayoutError("INVALID_CAPABILITY", "枚举能力不能配置数值范围", **details)
+
+
+def capability_value_valid(capability: DeviceCapability, value: object) -> bool:
+    if capability.value_type == "boolean":
+        return isinstance(value, bool)
+    if capability.value_type == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        return ((capability.minimum is None or value >= capability.minimum)
+                and (capability.maximum is None or value <= capability.maximum))
+    return isinstance(value, str) and capability.options is not None and value in capability.options
 
 
 def check_floor(floor: FloorLayout, boundary: Polygon, height: float) -> FloorLayout:
@@ -286,6 +452,62 @@ class ManageLayout:
     def furniture_types(self) -> list[FurnitureType]:
         return self._repository.furniture_types()
 
+    def device_types(self) -> list[DeviceType]:
+        return self._repository.device_types()
+
+    def create_furniture_type(self, request: CreateFurnitureType) -> FurnitureType:
+        check_config_schema(request.config_schema)
+        type_id = request.id or f"custom.{uuid4().hex[:12]}"
+        if self._repository.furniture_type(type_id) is not None:
+            raise LayoutError("FURNITURE_TYPE_EXISTS", "家具模板标识已存在", 409, typeId=type_id)
+        furniture_type = FurnitureType(id=type_id, **request.model_dump(exclude={"id"}))
+        self._repository.save_furniture_type(furniture_type)
+        return furniture_type
+
+    def update_furniture_type(self, type_id: str, request: SaveFurnitureType) -> FurnitureType:
+        check_config_schema(request.config_schema)
+        if self._repository.furniture_type(type_id) is None:
+            raise LayoutError("FURNITURE_TYPE_NOT_FOUND", "家具模板不存在", 404, typeId=type_id)
+        furniture_type = FurnitureType(id=type_id, **request.model_dump())
+        self._repository.save_furniture_type(furniture_type)
+        return furniture_type
+
+    def create_device_type(self, request: CreateDeviceType) -> DeviceType:
+        check_device_capabilities(request.capabilities)
+        type_id = request.id or f"custom.{uuid4().hex[:12]}"
+        if self._repository.device_type(type_id) is not None:
+            raise LayoutError("DEVICE_TYPE_EXISTS", "设备类型标识已存在", 409, typeId=type_id)
+        device_type = DeviceType(id=type_id, **request.model_dump(exclude={"id"}))
+        self._repository.save_device_type(device_type)
+        return device_type
+
+    def update_device_type(self, type_id: str, request: SaveDeviceType) -> DeviceType:
+        check_device_capabilities(request.capabilities)
+        existing = self._repository.device_type(type_id)
+        if existing is None:
+            raise LayoutError("DEVICE_TYPE_NOT_FOUND", "设备类型不存在", 404, typeId=type_id)
+        usage = self._repository.device_type_usage(type_id)
+        old_by_key = {capability.key: capability for capability in existing.capabilities}
+        new_by_key = {capability.key: capability for capability in request.capabilities}
+        for key, previous in old_by_key.items():
+            if key not in new_by_key:
+                if key in usage.scene_keys or any(key in state for state in usage.states):
+                    raise LayoutError("CAPABILITY_IN_USE", "设备能力正在被设备或场景使用，不能删除",
+                                      409, capability=key)
+            elif previous.value_type != new_by_key[key].value_type:
+                if any(key in state for state in usage.states):
+                    raise LayoutError("CAPABILITY_TYPE_CONFLICT", "已有设备使用该能力，不能修改值类型",
+                                      409, capability=key)
+        for state in usage.states:
+            for key, value in state.items():
+                capability = new_by_key.get(key)
+                if capability is not None and not capability_value_valid(capability, value):
+                    raise LayoutError("CAPABILITY_VALUE_CONFLICT", "已有设备的当前值不符合新范围",
+                                      409, capability=key)
+        device_type = DeviceType(id=type_id, **request.model_dump())
+        self._repository.save_device_type(device_type)
+        return device_type
+
     def create(self, request: CreateHome) -> HomeView:
         def change(current: HomeLayout | None) -> HomeLayout:
             if current is not None:
@@ -356,6 +578,31 @@ class ManageLayout:
             return floor.model_copy(update={"items": items})
 
         return self._edit_floor(floor_id, request.home_revision, request.revision, move)
+
+    def export_items(self, floor_id: str) -> ExportItems:
+        floor = self.floor(floor_id)
+        return ExportItems(
+            format_version=1,
+            source_floor_id=floor_id,
+            items=[item.model_copy(update={"device_id": None}) for item in floor.items],
+        )
+
+    def import_items(self, floor_id: str, request: ImportItems) -> FloorView:
+        require_unique((item.id for item in request.items), "item")
+        for item in request.items:
+            if self._repository.item_exists(item.id):
+                raise LayoutError("ITEM_ID_CONFLICT", "导入物品标识已存在", 409, itemId=item.id)
+
+        def append(floor: FloorLayout) -> FloorLayout:
+            existing = {item.id for item in floor.items}
+            for item in request.items:
+                if item.id in existing:
+                    raise LayoutError("ITEM_ID_CONFLICT", "导入物品标识已存在", 409, itemId=item.id)
+            imported = [item.model_copy(update={"device_id": None, "room_id": None})
+                        for item in request.items]
+            return floor.model_copy(update={"items": [*floor.items, *imported]})
+
+        return self._edit_floor(floor_id, request.home_revision, request.revision, append)
 
     def _edit_floor(self, floor_id: str, home_revision: int, revision: int,
                     edit: Callable[[FloorLayout], FloorLayout]) -> FloorView:

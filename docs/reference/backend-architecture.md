@@ -62,18 +62,19 @@ flowchart TB
 | `GET /api/floors/{floorId}/layout` | 返回 `{id, revision, homeRevision, rooms, walls, items, ...}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
 | `PUT /api/floors/{floorId}/layout` | 提交 `{revision, homeRevision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
 | `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, homeRevision, xCm, yCm}`，可选 `zCm`。沿用同一版本与房间归属校验，成功返回更新后的楼层布局。 |
-| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`。导入 `{revision, formatVersion:1, items}`，校验 ID、房间、类型、尺寸与坐标后整批追加，返回更新后的布局。 |
+| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`，不包含设备绑定。导入 `{revision, homeRevision, formatVersion:1, items}`，校验 ID 冲突、房间、类型、尺寸与坐标后整批追加，设备绑定由服务端重建，返回更新后的布局。 |
 | `GET /api/furniture-types` · `POST /api/furniture-types` · `PUT /api/furniture-types/{typeId}` | 读取目录，管理员新增和更新模板。模板携带示意图、默认尺寸、`configSchema`、`deviceTypeId` 和能力描述。 |
 | `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由管理员注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |
-| `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、类型筛选。设备状态包含 `deviceId, typeId, online, values, version, updatedAt`。 |
-| `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
+| `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、`typeId` 筛选。设备状态包含 `deviceId, itemId, floorId, roomId, typeId, name, online, values, version, updatedAt`。 |
+| `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status, capability, value}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
 | `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
+| `POST /api/simulation/devices/{deviceId}/online` · `POST /api/simulation/devices/{deviceId}/fault` | 本机演示用：切换模拟设备在线状态，或注入下一次执行失败和延迟，用于验证离线、失败和确认超时反馈。 |
 | `GET /api/scenes` · `PUT /api/scenes/{sceneId}` | 查看回家、离家、睡眠预设。管理员维护启用状态、条件组和有序动作，保留预设类型。新配置应用于新运行。 |
 | `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` | 提交 `{requestId}`，离家可带 `{context: {confirmedEmpty: true}}` 作为本次手动确认。返回 202 和 `{runId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据。 |
 | `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。 |
 | `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。 |
 
-基础户型接口现供本机联调。接入账号后，未登录返回 401，权限不足返回 403。目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。
+基础户型、目录和设备接口现供本机联调。接入账号后，未登录返回 401，权限不足返回 403。目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。设备模拟接口仅用于本机演示，正式环境应限制为管理员或移除。
 
 环境输入首版来自模拟器预置数据和管理员注入的演示样本。部署采用同源 Cookie，使用 HttpOnly、SameSite=Lax、生产 HTTPS 下 Secure。会话仅在数据库存摘要，密码存哈希。WS 握手校验会话及 Origin，退出、过期或权限变化后撤销连接授权。
 

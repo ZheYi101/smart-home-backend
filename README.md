@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已接入 SQLite 和基础户型接口，支持从空白创建房屋、编辑多层户型、调整层高和布放物品。可控物品保存时自动绑定设备。当前户型接口供本机开发和联调使用，账号、设备控制和场景执行按后续模块接入。
+已接入 SQLite 和基础户型接口，支持从空白创建房屋、编辑多层户型、调整层高和布放物品。可控物品保存时自动绑定设备，物品支持按楼层 JSON 导入导出，家具模板与设备类型/能力元数据可通过接口维护。设备支持命令下发、确认状态、状态历史和 `/ws/state` 实时推送，内置模拟器可切换在线/离线并注入失败或延迟。当前设备接口供本机联调使用，账号与场景执行按后续模块接入。
 
 ## 本机启动
 
@@ -25,6 +25,8 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 | [后端文档索引](docs/README.md) | 供 AI 与组员查阅的需求、架构、数据库设计与开发记录 |
 | [SQLite 初始迁移](app/persistence/migrations/001-initial.sql) | 运行时初始化空数据库，记录迁移版本 |
 | [多层户型迁移](app/persistence/migrations/002-home-layout.sql) | 增加房屋、楼层轮廓和层高、物品竖向坐标，并注册基础模板 |
+| [目录元数据迁移](app/persistence/migrations/003-catalog-metadata.sql) | 补充家具模板、设备类型和能力元数据 |
+| [设备演示迁移](app/persistence/migrations/004-device-demo.sql) | 演示环境设备上线，收尾遗留的处理中命令 |
 | [前端仓库](https://github.com/ZheYi101/smart-home-frontend) 的 `docs/README.md` | 前端页面、交互设计、UI 风格与联调记录 |
 
 ## 开发协作
