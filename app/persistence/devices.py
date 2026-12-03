@@ -118,6 +118,7 @@ class SQLiteDeviceRepository:
         request_id: str,
         capability: str,
         value: object,
+        source: str = "manual",
     ) -> tuple[CommandRecord, bool]:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -125,8 +126,8 @@ class SQLiteDeviceRepository:
                 connection.execute("""
                     INSERT INTO device_commands
                         (device_id, request_id, source, capability_key, value_json, status, created_at)
-                    VALUES (?, ?, 'manual', ?, ?, 'pending', ?)
-                """, (device_id, request_id, capability,
+                    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """, (device_id, request_id, source, capability,
                       json.dumps(value, ensure_ascii=False), utc_now()))
             except sqlite3.IntegrityError:
                 existing = self._command_with(connection, device_id, request_id)

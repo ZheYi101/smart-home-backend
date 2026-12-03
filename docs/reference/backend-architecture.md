@@ -69,12 +69,16 @@ flowchart TB
 | `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status, capability, value}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
 | `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
 | `POST /api/simulation/devices/{deviceId}/online` · `POST /api/simulation/devices/{deviceId}/fault` | 本机演示用：切换模拟设备在线状态，或注入下一次执行失败和延迟，用于验证离线、失败和确认超时反馈。 |
-| `GET /api/scenes` · `PUT /api/scenes/{sceneId}` | 查看回家、离家、睡眠预设。管理员维护启用状态、条件组和有序动作，保留预设类型。新配置应用于新运行。 |
-| `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` | 提交 `{requestId}`，离家可带 `{context: {confirmedEmpty: true}}` 作为本次手动确认。返回 202 和 `{runId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据。 |
-| `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。 |
-| `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。 |
+| `GET /api/scenes` | 查看回家、离家、睡眠预设及自定义场景。 |
+| `POST /api/scenes` · `PUT /api/scenes/{sceneId}` | 创建和配置场景，请求包含 `{name, enabled, conditions, actions}`。创建返回 201，类型为 `custom`。名称去除首尾空白后为 1～80 字符。更新省略 `name` 时沿用原名，类型固定。允许保存空动作列表，执行时记录跳过原因。新配置应用于新运行。 |
+| `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` · `GET /api/scenes/{sceneId}/runs` | 提交 `{requestId}`。需确认家中无人时可带 `{context: {confirmedEmpty: true}}`。返回 202 和 `{runId, sceneId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据，列表返回最近运行。 |
+| `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。未采样的房间也会返回，便于演示注入。 |
+| `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
+| `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |
 
 基础户型、目录和设备接口现供本机联调。接入账号后，未登录返回 401，权限不足返回 403。目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。设备模拟接口仅用于本机演示，正式环境应限制为管理员或移除。
+
+场景运行按创建时的配置快照执行。条件不满足时整次运行记为 `skipped` 并保留原因；条件通过后逐步更新步骤状态。设备命令复用控制服务的幂等、串行和状态写回，单个动作失败、超时或设备离线不会阻断后续动作，最终结果为全部成功、部分成功、失败或跳过。动态温控在动作开始时读取房间最近样本，将季节、输入读数、目标温度和理由写入步骤与会话；读数缺测、过期或处于过渡季时该步骤记为 `skipped` 并说明原因。之后的环境注入会触发活动会话按 1°C 滞回重新检查，只有确认开关需要变化时才下发命令。
 
 环境输入首版来自模拟器预置数据和管理员注入的演示样本。部署采用同源 Cookie，使用 HttpOnly、SameSite=Lax、生产 HTTPS 下 Secure。会话仅在数据库存摘要，密码存哈希。WS 握手校验会话及 Origin，退出、过期或权限变化后撤销连接授权。
 
@@ -88,6 +92,7 @@ WebSocket 路径为 `/ws/state`。消息信封 `{type, data, at}`，时间为 UT
 | `device.command` | `requestId, deviceId, status, reason?`。状态为 `pending/running/succeeded/failed/timed_out`。 | 只更新命令进度。确认值通过快照消息更新。 |
 | `scene.run` | `runId, sceneId, status, version, steps`，步骤包含序号、状态和说明。 | 按快照版本更新运行进度。结果保留跳过、部分失败和温控计算依据。 |
 | `env.updated` | 房间环境读数和 `observedAt`。 | 界面按采样时间更新环境值和新鲜度。 |
+| `temperature.session` | 温控会话 ID、设备、房间、目标温度、计算依据、最近决策和 `status`（`active` 或 `ended`）。 | 更新活动会话列表和滞回说明；`ended` 时移除会话。 |
 
 客户端启动或重连时先订阅并暂存实时事件，再 GET 设备列表和正在查看的运行记录，合并暂存消息。每份快照只覆盖更旧版本。同一个命令进入终态后锁定结果，状态不明时通过 GET 查询。WS 断线期间以 HTTP 快照和状态查询补齐显示。
 
