@@ -46,7 +46,9 @@ class SQLiteSceneRepository:
         with closing(self._database.connect()) as connection:
             rows = connection.execute(
                 SCENE_QUERY + """
-                ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'away' THEN 1 ELSE 2 END, id
+                ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'away' THEN 1
+                                  WHEN 'sleep' THEN 2 ELSE 3 END,
+                         updated_at DESC, id
                 """
             ).fetchall()
             return [self._scene_with(connection, row) for row in rows]
@@ -74,6 +76,32 @@ class SQLiteSceneRepository:
             updated_at=row["updated_at"],
         )
 
+    def create_scene(
+        self,
+        name: str,
+        enabled: bool,
+        conditions: SceneConditions,
+        actions: list[SceneAction],
+    ) -> Scene:
+        scene_id = f"scene-{uuid4().hex[:12]}"
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""
+                INSERT INTO scenes (id, kind, name, enabled, conditions_json, updated_at)
+                VALUES (?, 'custom', ?, ?, ?, ?)
+            """, (
+                scene_id,
+                name,
+                1 if enabled else 0,
+                conditions.model_dump_json(by_alias=True),
+                utc_now(),
+            ))
+            self._insert_actions(connection, scene_id, actions)
+            scene = self._get_scene_with(connection, scene_id)
+            if scene is None:
+                raise RuntimeError("场景创建后未找到记录")
+            return scene
+
     def save_scene(
         self,
         scene_id: str,
@@ -95,28 +123,32 @@ class SQLiteSceneRepository:
                 scene_id,
             ))
             connection.execute("DELETE FROM scene_actions WHERE scene_id = ?", (scene_id,))
-            for position, action in enumerate(actions):
-                parameters = dict(action.parameters)
-                if action.action_type == "device_command":
-                    parameters["value"] = action.value
-                connection.execute("""
-                    INSERT INTO scene_actions
-                        (scene_id, position, action_type, device_id, capability_key,
-                         delay_ms, parameters_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    scene_id,
-                    position,
-                    action.action_type,
-                    action.device_id,
-                    action.capability,
-                    action.delay_ms,
-                    json.dumps(parameters, ensure_ascii=False),
-                ))
+            self._insert_actions(connection, scene_id, actions)
             scene = self._get_scene_with(connection, scene_id)
             if scene is None:
                 raise RuntimeError("场景保存后未找到记录")
             return scene
+
+    @staticmethod
+    def _insert_actions(connection, scene_id: str, actions: list[SceneAction]) -> None:
+        for position, action in enumerate(actions):
+            parameters = dict(action.parameters)
+            if action.action_type == "device_command":
+                parameters["value"] = action.value
+            connection.execute("""
+                INSERT INTO scene_actions
+                    (scene_id, position, action_type, device_id, capability_key,
+                     delay_ms, parameters_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                scene_id,
+                position,
+                action.action_type,
+                action.device_id,
+                action.capability,
+                action.delay_ms,
+                json.dumps(parameters, ensure_ascii=False),
+            ))
 
     def create_run(
         self,

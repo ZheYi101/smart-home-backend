@@ -26,6 +26,17 @@
 
 
 
+## 自定义场景（迁移 006）
+
+[迁移 006](../../app/persistence/migrations/006-custom-scenes.sql) 重建 `scenes` 表，把 `kind` 约束扩展为 `home`、`away`、`sleep`、`custom`，去掉原来的全局 `UNIQUE(kind)`，改为只对三个预设类型建部分唯一索引：
+
+```sql
+CREATE UNIQUE INDEX scenes_preset_kind_idx
+    ON scenes(kind) WHERE kind IN ('home', 'away', 'sleep');
+```
+
+自定义场景由 `POST /api/scenes` 创建，服务端生成 `scene-` 前缀的稳定 ID，名称、启用状态、条件和有序动作与预设共用表结构。`ManageScenes.list` 只对空的预设补齐默认动作，自定义场景保留创建时的动作列表。运行记录、步骤和温控会话继续按场景 ID 关联，无需额外表。
+
 ## 基础户型设计（迁移 002）
 
 ### 从空白户型开始

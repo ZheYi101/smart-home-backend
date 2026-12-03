@@ -7,6 +7,7 @@ from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.domain.devices import CommandRequest, DeviceError, DeviceSnapshot
 from app.domain.scenes import (
+    CreateScene,
     RunScene,
     SaveScene,
     Scene,
@@ -45,7 +46,7 @@ class ManageScenes:
         scenes = self._scenes.list_scenes()
         result: list[Scene] = []
         for scene in scenes:
-            if scene.actions:
+            if scene.actions or scene.kind == "custom":
                 result.append(scene)
                 continue
             actions = self._preset_actions(scene)
@@ -115,6 +116,18 @@ class ManageScenes:
         if scene is None:
             raise SceneError("SCENE_NOT_FOUND", "场景不存在", 404, sceneId=scene_id)
         return scene
+
+    def create(self, request: CreateScene) -> Scene:
+        name = request.name.strip()
+        if not name:
+            raise SceneError("INVALID_SCENE_NAME", "场景名称不能为空", 422)
+        actions = [
+            self._validated_action(index, action)
+            for index, action in enumerate(request.actions)
+        ]
+        return self._scenes.create_scene(
+            name, request.enabled, request.conditions, actions,
+        )
 
     def save(self, scene_id: str, request: SaveScene) -> Scene:
         self.get(scene_id)

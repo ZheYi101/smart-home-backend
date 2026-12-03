@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
-SceneKind = Literal["home", "away", "sleep"]
+SceneKind = Literal["home", "away", "sleep", "custom"]
 SceneActionType = Literal["device_command", "dynamic_temperature", "stop_temperature"]
 SceneRunStatus = Literal["pending", "running", "succeeded", "partial", "failed", "skipped"]
 SceneStepStatus = Literal["pending", "running", "succeeded", "failed", "timed_out", "skipped"]
@@ -57,6 +57,13 @@ class SaveScene(SceneModel):
     enabled: bool
     conditions: SceneConditions = Field(default_factory=SceneConditions)
     actions: list[SceneActionInput] = Field(default_factory=list, max_length=20)
+
+
+class CreateScene(SceneModel):
+    name: str = Field(min_length=1, max_length=40)
+    enabled: bool = True
+    conditions: SceneConditions = Field(default_factory=SceneConditions)
+    actions: list[SceneActionInput] = Field(min_length=1, max_length=20)
 
 
 class RunScene(SceneModel):
