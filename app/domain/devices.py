@@ -19,7 +19,7 @@ class DeviceSnapshot(DeviceModel):
     device_id: str
     item_id: str
     floor_id: str
-    room_id: str
+    room_id: str | None = None
     type_id: str
     name: str
     online: bool

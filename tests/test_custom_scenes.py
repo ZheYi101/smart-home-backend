@@ -4,13 +4,25 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from app.application.layout import CreateHome, Item, ManageLayout, Point, Room, SaveFloor
+from app.application.layout import (
+    CreateHome,
+    Dimensions,
+    Doorway,
+    FloorPosition,
+    Item,
+    ManageLayout,
+    Point,
+    Room,
+    SaveFloor,
+    Wall,
+    WallPosition,
+    Window,
+)
 from app.application.scenes import ManageScenes
 from app.application.temperature import TemperatureService
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.devices.simulator import SimulatedDeviceAdapter
-from app.domain.devices import utc_now
 from app.domain.scenes import CreateScene, RunScene, SaveScene, SceneActionInput, SceneError
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
@@ -19,20 +31,56 @@ from app.persistence.scenes import SQLiteSceneRepository
 from app.persistence.sqlite import MIGRATIONS, SCHEMA_VERSION, SQLiteDatabase
 
 
+def _point(x: float, y: float) -> Point:
+    return Point(x_cm=x, y_cm=y)
+
+
 def place_devices(database: SQLiteDatabase) -> tuple[str, str]:
     layouts = ManageLayout(SQLiteLayoutRepository(database))
     home = layouts.create(CreateHome(name="测试户型", width_cm=800, depth_cm=600, floor_count=1))
     floor = layouts.floor(home.floors[0].id)
-    room = Room(id="living", name="客厅", boundary=[
-        Point(x_cm=x, y_cm=y) for x, y in [(0, 0), (800, 0), (800, 600), (0, 600)]
-    ])
+    room = Room(
+        id="living",
+        name="客厅",
+        room_type="living",
+        floor_offset_cm=0,
+        ceiling_height_cm=280,
+        vertices=[_point(x, y) for x, y in [(0, 0), (800, 0), (800, 600), (0, 600)]],
+    )
+    wall = Wall(
+        id="wall-living",
+        start=_point(0, 0),
+        end=_point(800, 0),
+        thickness_cm=14,
+        height_cm=280,
+    )
     floor = layouts.save_floor(floor.id, SaveFloor(
-        revision=floor.revision, home_revision=floor.home_revision, rooms=[room], walls=[],
+        revision=floor.revision,
+        home_revision=floor.home_revision,
+        rooms=[room],
+        walls=[wall],
+        doorways=[],
+        windows=[],
         items=[
-            Item(id="lamp", furniture_type_id="builtin.lamp", name="灯具",
-                 x_cm=100, y_cm=100, width_cm=30, depth_cm=30, height_cm=140),
-            Item(id="ac", furniture_type_id="builtin.air-conditioner", name="空调",
-                 x_cm=300, y_cm=100, width_cm=90, depth_cm=28, height_cm=28),
+            Item(
+                id="lamp",
+                item_type_id="builtin.lamp",
+                name="灯具",
+                anchor_type="floor",
+                room_id="living",
+                dimensions=Dimensions(width_cm=30, depth_cm=30, height_cm=140),
+                position=FloorPosition(x_cm=100, y_cm=100, z_cm=70),
+            ),
+            Item(
+                id="ac",
+                item_type_id="builtin.air-conditioner",
+                name="空调",
+                anchor_type="wall",
+                room_id="living",
+                wall_id="wall-living",
+                dimensions=Dimensions(width_cm=90, depth_cm=28, height_cm=28),
+                position=WallPosition(offset_cm=300, z_cm=220),
+            ),
         ],
     ))
     device_ids = {item.id: item.device_id for item in floor.items}
@@ -49,8 +97,9 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         self.database.initialize()
         self.light_id, _ = place_devices(self.database)
         self.events = EventBus()
-        self.repository = SQLiteSceneRepository(self.database)
-        self.devices = SQLiteDeviceRepository(self.database)
+        layout_repository = SQLiteLayoutRepository(self.database)
+        self.repository = SQLiteSceneRepository(self.database, layout_repository.item_locations)
+        self.devices = SQLiteDeviceRepository(self.database, layout_repository.item_locations)
         control = DeviceControlService(self.devices, SimulatedDeviceAdapter(), self.events)
         self.addAsyncCleanup(control.shutdown)
         temperature = TemperatureService(
@@ -106,44 +155,108 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(listed["sleep"].actions)
 
 
-class CustomSceneMigrationTest(unittest.TestCase):
-    def test_upgrade_preserves_scene_actions_history_and_temperature_session(self) -> None:
+class LayoutJsonTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.database = SQLiteDatabase(Path(temporary.name) / "layout.sqlite3")
+        self.database.initialize()
+        self.layouts = ManageLayout(SQLiteLayoutRepository(self.database))
+
+    def test_round_trip_preserves_openings_anchors_and_devices(self) -> None:
+        home = self.layouts.create(CreateHome(name="两层测试", width_cm=800, depth_cm=600, floor_count=1))
+        floor = self.layouts.floor(home.floors[0].id)
+        left = Room(
+            id="left", name="左室", ceiling_height_cm=280,
+            vertices=[_point(x, y) for x, y in [(0, 0), (500, 0), (500, 400), (0, 400)]],
+        )
+        right = Room(
+            id="right", name="右室", ceiling_height_cm=280,
+            vertices=[_point(x, y) for x, y in [(500, 0), (800, 0), (800, 400), (500, 400)]],
+        )
+        wall = Wall(
+            id="partition", start=_point(500, 0), end=_point(500, 400),
+            thickness_cm=14, height_cm=280,
+        )
+        doorway = Doorway(
+            id="door-1", item_type_id="builtin.doorway", name="门洞",
+            wall_id="partition", room_ids=["left", "right"],
+            offset_cm=100, width_cm=90, bottom_cm=0, height_cm=210,
+        )
+        window = Window(
+            id="window-1", item_type_id="builtin.window", name="窗户",
+            wall_id="partition", room_id="right",
+            offset_cm=300, width_cm=100, bottom_cm=90, height_cm=120,
+        )
+        air_conditioner = Item(
+            id="ac-1", item_type_id="builtin.air-conditioner", name="空调",
+            anchor_type="wall", room_id="left", wall_id="partition",
+            dimensions=Dimensions(width_cm=90, depth_cm=28, height_cm=28),
+            position=WallPosition(offset_cm=230, z_cm=220),
+        )
+        lamp = Item(
+            id="lamp-1", item_type_id="builtin.lamp", name="落地灯",
+            anchor_type="floor", room_id="left",
+            dimensions=Dimensions(width_cm=30, depth_cm=30, height_cm=140),
+            position=FloorPosition(x_cm=100, y_cm=100, z_cm=70),
+        )
+        saved = self.layouts.save_floor(floor.id, SaveFloor(
+            revision=floor.revision,
+            home_revision=floor.home_revision,
+            rooms=[left, right],
+            walls=[wall],
+            doorways=[doorway],
+            windows=[window],
+            items=[air_conditioner, lamp],
+        ))
+        self.assertEqual(len(saved.doorways), 1)
+        self.assertEqual(saved.doorways[0].room_ids, ["left", "right"])
+        self.assertEqual(saved.windows[0].room_id, "right")
+        self.assertIsNone(saved.doorways[0].device_id)
+        self.assertIsNone(saved.windows[0].device_id)
+        self.assertIsNotNone(saved.items[0].device_id)
+
+        reloaded = self.layouts.read().floors[0]
+        self.assertEqual(reloaded.doorways[0].offset_cm, 100)
+        self.assertEqual(reloaded.windows[0].room_id, "right")
+        self.assertIsInstance(reloaded.items[0].position, WallPosition)
+        self.assertEqual(reloaded.items[0].position.offset_cm, 230)
+        self.assertIsInstance(reloaded.items[1].position, FloorPosition)
+        self.assertEqual(reloaded.rooms[0].name, "左室")
+
+        with closing(self.database.connect()) as connection:
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 2)
+
+
+class LayoutMigrationTest(unittest.TestCase):
+    def test_rebuild_from_version_6_discards_legacy_rows(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = SQLiteDatabase(Path(temporary) / "legacy.sqlite3")
             with closing(database.connect()) as connection:
-                for migration in MIGRATIONS[:5]:
+                for migration in MIGRATIONS[:6]:
                     connection.executescript(migration.read_text(encoding="utf-8"))
-            _, ac_id = place_devices(database)
-            now = utc_now()
-            with closing(database.connect()) as connection, connection:
-                connection.execute("UPDATE scenes SET name = '旧回家', enabled = 0 WHERE id = 'scene-home'")
-                connection.execute("""
-                    INSERT INTO scene_actions (scene_id, position, action_type, device_id)
-                    VALUES ('scene-home', 0, 'dynamic_temperature', ?)
-                """, (ac_id,))
-                connection.execute("""
-                    INSERT INTO scene_runs (id, scene_id, request_id, actor_id, status, config_snapshot_json, created_at)
-                    VALUES ('old-run', 'scene-home', 'old-request', 'system-demo', 'succeeded', '{"name":"旧回家"}', ?)
-                """, (now,))
-                connection.execute("""
-                    INSERT INTO scene_run_steps (run_id, position, status) VALUES ('old-run', 0, 'succeeded')
-                """)
-                connection.execute("""
-                    INSERT INTO temperature_sessions
-                        (id, device_id, run_id, room_id, mode, target_c, calculation_json, started_at)
-                    VALUES ('old-session', ?, 'old-run', 'living', 'cool', 26, '{}', ?)
-                """, (ac_id, now))
-
             database.initialize()
+            self.assertEqual(SCHEMA_VERSION, 7)
             self.assertTrue(database.is_ready())
-            repository = SQLiteSceneRepository(database)
-            scene = repository.get_scene("scene-home")
-            self.assertEqual((scene.name, scene.enabled, scene.actions[0].device_id), ("旧回家", False, ac_id))
-            run = repository.get_run("old-run")
-            self.assertEqual((run.scene_name, run.steps[0].status), ("旧回家", "succeeded"))
             with closing(database.connect()) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-                self.assertEqual(connection.execute(
-                    "SELECT run_id FROM temperature_sessions WHERE id = 'old-session'",
-                ).fetchone()[0], "old-run")
+                home_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(homes)")
+                }
+                item_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(items)")
+                }
+                item_type_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(item_types)")
+                }
+                self.assertIn("layout_json", home_columns)
+                self.assertNotIn("boundary_json", home_columns)
+                self.assertIn("element_kind", item_columns)
+                self.assertNotIn("floor_id", item_columns)
+                self.assertIn("image_ref", item_type_columns)
+                self.assertEqual(connection.execute("SELECT count(*) FROM item_types").fetchone()[0], 10)
+                self.assertEqual(connection.execute("SELECT count(*) FROM device_types").fetchone()[0], 5)
+                self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 0)
+                self.assertEqual(connection.execute("SELECT count(*) FROM homes").fetchone()[0], 0)

@@ -1,5 +1,16 @@
 # 后端开发与联调记录
 
+## 2026-12-13 布局 JSON 重建与后端适配
+
+- 修复并注册迁移 007：原脚本在未删除旧表的情况下重复 `CREATE TABLE device_types`，执行会失败；现改为删除 `device_capabilities`、`device_types` 后重建，并注册为第 7 个迁移。`item_types` 增加 `image_ref`，补回家具模板的示意图和属性 schema。
+- 新 schema 以 `homes.layout_json` 为唯一几何真源：保留 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；`rooms`、`items` 只保存稳定身份和非几何字段，`walls` 表删除。`items.element_kind` 统一区分普通物品、门洞和窗户，门窗身份也落在 `items`。
+- 后端领域模型和校验重写：支持地面、墙面、吊顶三种安装位置；墙面实例旋转固定为 0，安装方向由 `room_id + wall_id` 决定；门洞校验两侧相邻房间，窗户可选 `room_id`；校验房间净高、墙体范围、开口重叠、模板类别和默认安装方式。
+- 保存链路改为事务内的整快照校验：布局 JSON 与 `floors/rooms/items` 身份、设备绑定同事务写入；未出现的房间和元素归档，关联场景动作或处理中命令时拒绝。
+- 接口调整：模板目录改为 `/api/item-types`，模板增加 `elementKind`、`defaultAnchorType`、`renderKey`、`imageRef`；楼层布局和整屋保存增加 `doorways`、`windows`；物品导入导出升为 `formatVersion: 2`。
+- 设备、场景和环境不再读取 `items` 的空间列：由布局 JSON 建立 `itemId → (floorId, roomId)` 索引，设备快照的 `roomId` 允许为空，温控动作在设备未归属房间时返回失败原因。
+- 更新测试：`test_custom_scenes.py` 增加布局 JSON 往返和 007 重建用例；`test_temperature_regression.py` 改用新布局用例构建设备。前端尚未同步，页面仍使用旧字段和旧目录接口。
+- 验证命令：`python -m compileall -q app tests`、`python -m unittest discover -s tests -v`。本次代码提交未执行命令校验，结果待运行后补充。
+
 ## 2026-12-03 修复手动接管与自动温控并发
 
 - 新受理的手动命令会使旧温控操作失效，包括等待执行、等待确认和准备创建会话的操作。同一请求 ID 的重试返回已记录结果。

@@ -1,6 +1,117 @@
 # 数据库设计
 
-[SQLite 迁移 001](../../app/persistence/migrations/001-initial.sql) 是单层户型和设备数据的建表基线。[迁移 002](../../app/persistence/migrations/002-home-layout.sql) 在此基础上支持多层户型并保留已有标识和引用。下文记录基础户型的规则，再列出迁移 001 的关系模型作为基线。
+[SQLite 迁移 001](../../app/persistence/migrations/001-initial.sql) 是单层户型和设备数据的建表基线。[迁移 002](../../app/persistence/migrations/002-home-layout.sql) 在此基础上支持多层户型。[迁移 007](../../app/persistence/migrations/007-layout-json-rebuild.sql) 是当前 schema：开发期破坏性重建，把全部几何集中到 `homes.layout_json`。下文先说明 007 的目标结构，再保留 001–006 的历史规则供追溯。
+
+## 布局 JSON 重建（迁移 007，当前 schema）
+
+[迁移 007](../../app/persistence/migrations/007-layout-json-rebuild.sql) 明确用于开发数据库：清空旧户型、设备、场景、环境、账号和会话数据，不逐行回填，也不保留双读/双写兼容层。迁移后 `PRAGMA user_version = 7`，`homes.layout_json` 是房屋边界、楼层几何、房间轮廓、墙体、门洞、窗户和物品位置的唯一真源。
+
+### 表职责
+
+| 表 | 迁移 007 后的职责 |
+| --- | --- |
+| `homes` | 房屋 ID、名称、`revision` 和唯一非空 `layout_json`；不再保存房屋边界 JSON 或默认层高 |
+| `floors` | 稳定楼层 ID、房屋 ID、名称、`revision` 和更新时间；楼层顺序、标高、轮廓和层高只在 JSON |
+| `rooms` | 稳定房间 ID、名称、语义类型 `room_type` 和归档时间；多边形只在 JSON |
+| `items` | 统一元素身份表：`element_kind` 取 `item`、`doorway`、`window`，保存模板、名称、属性、实例 `anchor_type` 和归档时间；不保存楼层、房间、墙、坐标或尺寸 |
+| `item_types` | 家具、门洞和窗户模板：`element_kind`、默认尺寸、`icon_ref`、`image_ref`、`default_anchor_type`、属性 schema、程序化 `render_key` 和可选 `device_type_id` |
+| `devices` | 运行时设备：`item_id` 可指向任意一类元素，保存设备类型、在线状态、确认值、版本和归档时间；不保存几何或 anchor |
+| `walls` | 已删除；墙体几何只存在于 `layout_json.floors[].walls` |
+
+`rooms.floor_id` 和 `items.floor_id/room_id/wall_id/x_cm/y_cm/z_cm/rotation_deg/width_cm/depth_cm/height_cm` 均不再存在。设备、场景和环境需要空间归属时，从 `layout_json` 建立 `item_id → (floor_id, room_id)` 索引，不再 JOIN `items` 的空间列。
+
+### 布局 JSON 结构
+
+`layout_json` 使用 snake_case，与 API 的 camelCase 通过别名转换。只保存几何和实例尺寸，不保存名称、模板、属性或 `device_id`。
+
+```json
+{
+    "schema_version": 1,
+    "coordinate_system_version": 1,
+    "unit": "cm",
+    "coordinate_system": {"origin": "home", "x_axis": "right", "y_axis": "down", "z_axis": "up"},
+    "boundary": [{"x_cm": 0, "y_cm": -400}, {"x_cm": 1000, "y_cm": -400},
+                 {"x_cm": 1000, "y_cm": 800}, {"x_cm": 0, "y_cm": 800}],
+    "default_floor_height_cm": 280,
+    "floors": [{
+        "id": "floor1",
+        "level": 0,
+        "elevation_cm": 0,
+        "height_cm": 280,
+        "boundary": null,
+        "rooms": [
+            {
+                "id": "room1",
+                "floor_offset_cm": 0,
+                "ceiling_height_cm": 280,
+                "vertices": [{"x_cm": 0, "y_cm": 0}, {"x_cm": 1000, "y_cm": 0},
+                             {"x_cm": 1000, "y_cm": 800}, {"x_cm": 0, "y_cm": 800}]
+            },
+            {
+                "id": "room2",
+                "floor_offset_cm": 0,
+                "ceiling_height_cm": 280,
+                "vertices": [{"x_cm": 0, "y_cm": -400}, {"x_cm": 1000, "y_cm": -400},
+                             {"x_cm": 1000, "y_cm": 0}, {"x_cm": 0, "y_cm": 0}]
+            }
+        ],
+        "walls": [{
+            "id": "wall-current-1",
+            "start": {"x_cm": 0, "y_cm": 0},
+            "end": {"x_cm": 1000, "y_cm": 0},
+            "height_cm": 280,
+            "thickness_cm": 14
+        }],
+        "doorways": [{
+            "id": "doorway1", "wall_id": "wall-current-1", "room_ids": ["room1", "room2"],
+            "offset_cm": 500, "width_cm": 90, "bottom_cm": 0, "height_cm": 210
+        }],
+        "windows": [{
+            "id": "window1", "wall_id": "wall-current-1", "room_id": "room1",
+            "offset_cm": 200, "width_cm": 180, "bottom_cm": 90, "height_cm": 120
+        }],
+        "items": [
+            {"id": "item-floor", "anchor_type": "floor", "room_id": "room1",
+             "dimensions": {"width_cm": 60, "depth_cm": 60, "height_cm": 150},
+             "position": {"x_cm": 300, "y_cm": 300, "z_cm": 75}, "rotation_deg": 0},
+            {"id": "item-wall", "anchor_type": "wall", "room_id": "room1", "wall_id": "wall-current-1",
+             "dimensions": {"width_cm": 60, "depth_cm": 15, "height_cm": 40},
+             "position": {"offset_cm": 300, "z_cm": 220}, "rotation_deg": 0},
+            {"id": "item-ceiling", "anchor_type": "ceiling", "room_id": "room1",
+             "dimensions": {"width_cm": 50, "depth_cm": 50, "height_cm": 20},
+             "position": {"x_cm": 700, "y_cm": 300, "offset_from_ceiling_cm": 10},
+             "rotation_deg": 0}
+        ]
+    }]
+}
+```
+
+### 稳定 ID 与快照 ID
+
+- `floors[].id` 对应 `floors.id`；`rooms[].id` 对应 `rooms.id`。
+- `doorways[].id`、`windows[].id`、`items[].id` 都引用 `items.id`，由 `items.element_kind` 判别类别；不另设 `instance_id`。
+- `walls[].id` 只在当前 `layout_json` 内有效。重画、拆分、合并墙体时可生成新 ID；门窗和墙挂物品在同一次快照中重新绑定。保存时按提交的完整快照校验所有 `wall_id`，不把旧 wall ID 当作跨版本身份。
+- 复制元素创建新 ID；删除有关联设备、命令或场景引用的元素时拒绝或归档，已归档 ID 禁止复用。墙可随快照整体替换。
+
+### 坐标与锚点
+
+- 长度统一为厘米，字段显式带 `_cm`。原点固定在房屋基准点，X 向右、Y 向下、Z 向上。楼层共享房屋平面坐标；`elevation_cm` 是楼层完成面相对房屋基准面的标高。
+- 房间 `floor_offset_cm` 是房间地面相对楼层完成面的偏移；`ceiling_height_cm` 是从房间地面向上的净高，且 `floor_offset_cm + ceiling_height_cm <= height_cm`。
+- 地面 item 的 `position` 为 `{x_cm, y_cm, z_cm}`，`z_cm` 是物品几何中心相对房间地面的高度；底面落地时 `z_cm = height_cm / 2`。
+- 墙面 item 的 `position` 为 `{offset_cm, z_cm}`，并通过 `room_id + wall_id` 唯一确定朝向房间的一侧；`offset_cm` 是中心沿 `start → end` 的投影，`z_cm` 是中心距房间地面的高度。实例 `rotation_deg` 必须为 0，朝向由墙体决定。
+- 吊顶 item 的 `position` 为 `{x_cm, y_cm, offset_from_ceiling_cm}`，后者是中心到天花板的竖直距离，向下为正；顶部贴天花板时等于 `height_cm / 2`。
+- 门洞记录两侧稳定 `room_ids`；窗户的 `room_id` 可选，省略时只作为墙面开口，不建立房间归属。
+
+### 保存与一致性
+
+1. 读取时从 `homes.layout_json` 解析快照，再按 ID 合并 `floors.name/revision`、`rooms.name/room_type`、`items` 身份和 `devices` 绑定，组装 API 的五类数组。
+2. 保存时在 `BEGIN IMMEDIATE` 事务中校验 `revision`、schema/坐标版本、全屋 ID 唯一性、房间多边形、墙段、门窗开口、三种 anchor、房间净高、模板类别与安装方式；随后更新 `layout_json`、身份记录和自动创建/恢复设备，任一失败整单回滚。
+3. 未出现在新快照中的房间和元素归档而不物理删除；元素关联场景动作或处理中命令时拒绝归档。`devices` 随元素归档。
+4. `item_types` 只提供默认尺寸和默认安装方式，不静默改写已有实例几何；已有元素使用的模板不能修改类别、默认安装方式或设备类型。
+
+### 迁移验证
+
+迁移事务内使用 `PRAGMA foreign_key_check` 确认没有悬空引用；提交后应满足 `PRAGMA user_version = 7`、`json_valid(homes.layout_json)`、`item_types` 和 `device_types` 种子完整。迁移会删除全部旧数据，只适用于本项目开发数据库；已有真实或需保留的数据必须另写带回填、映射和备份恢复能力的迁移。
 
 ## 目录元数据（迁移 003）
 
@@ -29,7 +140,7 @@
 [迁移 006](../../app/persistence/migrations/006-custom-scenes.sql) 扩展 `scenes.kind` 以支持多个 `custom` 场景，用部分唯一索引维持三类预设各一条。迁移保留已有场景 ID、动作、运行与温控会话的外键。列表读取时，允许自动配置的空白预设会按现有设备填充默认动作。显式保存场景配置后，空动作列表会按用户保存的状态保留。运行记录读取执行时的名称和配置快照。
 
 
-## 基础户型设计（迁移 002）
+## 历史：基础户型设计（迁移 002）
 
 ### 从空白户型开始
 
@@ -70,7 +181,7 @@
 
 2026-12-01 确认由房屋到物品的建模顺序、层高与总高的双向调整，以及物品完整归属单一房间的规则。若后续需要地下层、挑空或跨房安装，重新核对标高与空间归属规则。
 
-## 当前关系模型（迁移 001）
+## 历史：基础关系模型（迁移 001–006）
 
 ```mermaid
 erDiagram
@@ -114,7 +225,7 @@ erDiagram
 | `scene_runs`、`scene_run_steps` | 运行 ID、场景 ID、请求 ID、操作者、进度版本、当次配置快照。步骤键 `(run_id, position)` 与结果 | 场景内请求 ID 唯一。保存执行依据、步骤结果、错误及温控说明。历史记录保留运行时的配置。 |
 | `temperature_sessions` | 会话 ID、设备、房间、触发运行、本次目标温度、制冷或制热模式、计算依据、起止时间 | 部分唯一索引保证设备仅有一个活动温控会话。 |
 
-## 当前坐标与布局保存（迁移 001）
+## 历史：坐标与布局保存（迁移 001–006）
 
 后端坐标以厘米表示，平面原点在左上，+X 向右、+Y 向下。物品 `xCm/yCm` 为中心，`rotationDeg` 为绕中心顺时针角度，范围为 [0, 360)。`widthCm/depthCm` 为未旋转占地尺寸，`heightCm` 表示高度。房间 `boundary` 采用顶点数组 `[{xCm, yCm}, ...]`，闭合边从末点连接到首点。管理员手动创建和确认房间轮廓。墙体使用两个端点与实际厚度和高度，与房间轮廓独立保存。Babylon.js 在渲染边界将位置转换为米制 X/Z，旋转方向通过轴向对照测试确认。
 
