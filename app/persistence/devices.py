@@ -8,7 +8,7 @@ import sqlite3
 from app.domain.devices import CommandRecord, DeviceSnapshot, HistoryEntry, utc_now
 from app.persistence.sqlite import SQLiteDatabase
 
-LocationIndex = Callable[[], dict[str, tuple[str, str | None]]]
+LocationIndex = Callable[[sqlite3.Connection], dict[str, tuple[str, str | None]]]
 
 DEVICE_QUERY = """
     SELECT d.id AS device_id, d.item_id,
@@ -44,8 +44,8 @@ class SQLiteDeviceRepository:
         self._database = database
         self._item_locations = item_locations
 
-    def _locations(self) -> dict[str, tuple[str, str | None]]:
-        return {} if self._item_locations is None else self._item_locations()
+    def _locations(self, connection: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
+        return {} if self._item_locations is None else self._item_locations(connection)
 
     def list(
         self,
@@ -60,7 +60,8 @@ class SQLiteDeviceRepository:
             parameters.append(type_id)
         query += " ORDER BY i.name, d.id"
         with closing(self._database.connect()) as connection:
-            locations = self._locations()
+            connection.execute("BEGIN")
+            locations = self._locations(connection)
             rows = connection.execute(query, parameters).fetchall()
         snapshots = [_snapshot(row, locations.get(row["item_id"])) for row in rows]
         if floor_id is not None:
@@ -71,6 +72,7 @@ class SQLiteDeviceRepository:
 
     def get(self, device_id: str) -> DeviceSnapshot | None:
         with closing(self._database.connect()) as connection:
+            connection.execute("BEGIN")
             return self._get_with(connection, device_id)
 
     def _get_with(self, connection, device_id: str) -> DeviceSnapshot | None:
@@ -80,7 +82,7 @@ class SQLiteDeviceRepository:
         ).fetchone()
         if row is None:
             return None
-        return _snapshot(row, self._locations().get(row["item_id"]))
+        return _snapshot(row, self._locations(connection).get(row["item_id"]))
 
     def capability(self, device_id: str, capability: str) -> dict | None:
         with closing(self._database.connect()) as connection:

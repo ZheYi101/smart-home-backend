@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from app.application.layout import (
     CreateHome,
@@ -10,6 +11,7 @@ from app.application.layout import (
     Doorway,
     FloorPosition,
     Item,
+    LayoutError,
     ManageLayout,
     Point,
     Room,
@@ -121,6 +123,9 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
 
         scene = self.scenes.create(CreateScene(name="  阅读  ", enabled=True, actions=[power, brightness]))
         self.assertEqual((scene.kind, scene.name), ("custom", "阅读"))
+        self.assertNotEqual(self.light_id, "lamp")
+        self.assertEqual([action.room_id for action in scene.actions], ["living", "living"])
+        self.assertEqual(self.scenes.get(scene.id).actions[0].room_id, "living")
         other = self.scenes.create(CreateScene(name="休息", enabled=False))
         self.assertNotEqual(scene.id, other.id)
         self.assertEqual(self.scenes.get(other.id).actions, [])
@@ -139,6 +144,7 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         result = self.scenes.get_run(accepted.run_id)
         self.assertEqual((result.scene_name, result.scene_kind, result.status), ("读书", "custom", "succeeded"))
         self.assertEqual([step.details["capability"] for step in result.steps], ["brightness", "power"])
+        self.assertEqual([step.details["roomId"] for step in result.steps], ["living", "living"])
 
         by_id = {row.id: row for row in self.scenes.list()}
         self.assertEqual(by_id[scene.id].actions, [])
@@ -148,6 +154,7 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
     async def test_preset_defaults_remain_until_explicitly_replaced(self) -> None:
         presets = {row.kind: row for row in self.scenes.list()}
         self.assertTrue(presets["home"].actions)
+        self.assertEqual({action.room_id for action in presets["home"].actions}, {"living"})
         saved = self.scenes.save(presets["home"].id, SaveScene(enabled=True, actions=[]))
         self.assertEqual(saved.name, "回家")
         listed = {row.kind: row for row in self.scenes.list()}
@@ -162,6 +169,19 @@ class LayoutJsonTest(unittest.TestCase):
         self.database = SQLiteDatabase(Path(temporary.name) / "layout.sqlite3")
         self.database.initialize()
         self.layouts = ManageLayout(SQLiteLayoutRepository(self.database))
+
+    def test_archived_room_cannot_reappear_with_old_readings(self) -> None:
+        place_devices(self.database)
+        floor = self.layouts.read().floors[0]
+        empty = self.layouts.save_floor(floor.id, SaveFloor(
+            revision=floor.revision, home_revision=floor.home_revision,
+        ))
+        with self.assertRaises(LayoutError) as failed:
+            self.layouts.save_floor(floor.id, SaveFloor(
+                revision=empty.revision, home_revision=empty.home_revision, rooms=floor.rooms,
+            ))
+        self.assertEqual(failed.exception.code, "ROOM_ARCHIVED")
+        self.assertEqual(self.layouts.floor(floor.id), empty)
 
     def test_round_trip_preserves_openings_anchors_and_devices(self) -> None:
         home = self.layouts.create(CreateHome(name="两层测试", width_cm=800, depth_cm=600, floor_count=1))
@@ -230,13 +250,37 @@ class LayoutJsonTest(unittest.TestCase):
 
 
 class LayoutMigrationTest(unittest.TestCase):
-    def test_rebuild_from_version_6_discards_legacy_rows(self) -> None:
+    @staticmethod
+    def _legacy_database(directory: str) -> SQLiteDatabase:
+        database = SQLiteDatabase(Path(directory) / "legacy.sqlite3")
+        with closing(database.connect()) as connection, connection:
+            for migration in MIGRATIONS[:6]:
+                connection.executescript(migration.read_text(encoding="utf-8"))
+            connection.execute("""
+                INSERT INTO homes(id, name, boundary_json, default_floor_height_cm)
+                VALUES ('home', '原户型', '[]', 280)
+            """)
+        return database
+
+    def test_backup_failure_keeps_existing_database(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            database = SQLiteDatabase(Path(temporary) / "legacy.sqlite3")
+            database = self._legacy_database(temporary)
+            with patch("app.persistence.sqlite.NamedTemporaryFile", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    database.initialize()
             with closing(database.connect()) as connection:
-                for migration in MIGRATIONS[:6]:
-                    connection.executescript(migration.read_text(encoding="utf-8"))
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(connection.execute("SELECT name FROM homes").fetchone()[0], "原户型")
+
+    def test_rebuild_backs_up_existing_database_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = self._legacy_database(temporary)
             database.initialize()
+            database.initialize()
+            backup, = Path(temporary).glob("legacy.sqlite3.pre007-*.sqlite3")
+            with closing(SQLiteDatabase(backup).connect()) as connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(connection.execute("SELECT name FROM homes").fetchone()[0], "原户型")
             self.assertEqual(SCHEMA_VERSION, 7)
             self.assertTrue(database.is_ready())
             with closing(database.connect()) as connection:

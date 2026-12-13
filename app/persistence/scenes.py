@@ -17,7 +17,8 @@ from app.domain.scenes import (
 )
 from app.persistence.sqlite import SQLiteDatabase
 
-LocationIndex = Callable[[], dict[str, tuple[str, str | None]]]
+Locations = dict[str, tuple[str, str | None]]
+LocationIndex = Callable[[sqlite3.Connection], Locations]
 
 SCENE_QUERY = """
     SELECT id, kind, name, enabled, conditions_json, updated_at, use_default_actions
@@ -26,7 +27,7 @@ SCENE_QUERY = """
 
 ACTION_QUERY = """
     SELECT sa.scene_id, sa.position, sa.action_type, sa.device_id,
-           i.name AS device_name, sa.capability_key,
+           d.item_id, i.name AS device_name, sa.capability_key,
            sa.parameters_json, sa.delay_ms
     FROM scene_actions AS sa
     JOIN devices AS d ON d.id = sa.device_id
@@ -52,21 +53,24 @@ class SQLiteSceneRepository:
         self._database = database
         self._item_locations = item_locations
 
-    def _locations(self) -> dict[str, tuple[str, str | None]]:
-        return {} if self._item_locations is None else self._item_locations()
+    def _locations(self, connection: sqlite3.Connection) -> Locations:
+        return {} if self._item_locations is None else self._item_locations(connection)
 
     def list_scenes(self) -> list[Scene]:
         with closing(self._database.connect()) as connection:
+            connection.execute("BEGIN")
             rows = connection.execute(
                 SCENE_QUERY + """
                 ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'away' THEN 1 WHEN 'sleep' THEN 2 ELSE 3 END,
                          name COLLATE NOCASE, id
                 """
             ).fetchall()
-            return [self._scene_with(connection, row) for row in rows]
+            locations = self._locations(connection)
+            return [self._scene_with(connection, row, locations) for row in rows]
 
     def get_scene(self, scene_id: str) -> Scene | None:
         with closing(self._database.connect()) as connection:
+            connection.execute("BEGIN")
             return self._get_scene_with(connection, scene_id)
 
     def _get_scene_with(self, connection, scene_id: str) -> Scene | None:
@@ -79,12 +83,13 @@ class SQLiteSceneRepository:
             raise KeyError(scene_id)
         return scene
 
-    def _scene_with(self, connection, row) -> Scene:
+    def _scene_with(self, connection, row, locations: Locations | None = None) -> Scene:
         actions = connection.execute(
             ACTION_QUERY + " WHERE sa.scene_id = ? ORDER BY sa.position",
             (row["id"],),
         ).fetchall()
-        locations = self._locations()
+        if locations is None:
+            locations = self._locations(connection)
         return Scene(
             id=row["id"],
             kind=row["kind"],
@@ -92,7 +97,7 @@ class SQLiteSceneRepository:
             enabled=bool(row["enabled"]),
             conditions=SceneConditions.model_validate(json.loads(row["conditions_json"])),
             actions=[
-                _action(action, locations.get(action["device_id"], (None, None))[1])
+                _action(action, locations.get(action["item_id"], (None, None))[1])
                 for action in actions
             ],
             updated_at=row["updated_at"],

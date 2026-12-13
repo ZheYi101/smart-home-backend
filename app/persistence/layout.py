@@ -354,11 +354,13 @@ class SQLiteLayoutRepository:
             """, (floor.id, updated.id, floor.name, floor.revision, now))
 
             for room in floor.rooms:
-                connection.execute("""
+                saved_room = connection.execute("""
                     INSERT INTO rooms (id, name, room_type, archived_at) VALUES (?, ?, ?, NULL)
-                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, room_type=excluded.room_type,
-                        archived_at=NULL
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, room_type=excluded.room_type
+                    WHERE rooms.archived_at IS NULL
                 """, (room.id, room.name, room.room_type))
+                if saved_room.rowcount == 0:
+                    raise LayoutError("ROOM_ARCHIVED", "已归档的房间标识不能复用", 409, roomId=room.id)
                 active_room_ids.add(room.id)
 
             for element in [*floor.doorways, *floor.windows, *floor.items]:
@@ -720,12 +722,14 @@ class SQLiteLayoutRepository:
     def item_exists(self, item_id: str) -> bool:
         return self.element_exists(item_id)
 
-    def item_locations(self) -> dict[str, tuple[str, str | None]]:
-        with closing(self._database.connect()) as connection:
-            row = connection.execute("SELECT layout_json FROM homes").fetchone()
-            if row is None:
-                return {}
-            snapshot = SnapshotHome.model_validate_json(row["layout_json"])
+    def item_locations(self, connection: Connection | None = None) -> dict[str, tuple[str, str | None]]:
+        if connection is None:
+            with closing(self._database.connect()) as own:
+                return self.item_locations(own)
+        row = connection.execute("SELECT layout_json FROM homes").fetchone()
+        if row is None:
+            return {}
+        snapshot = SnapshotHome.model_validate_json(row["layout_json"])
         locations: dict[str, tuple[str, str | None]] = {}
         for floor in snapshot.floors:
             for item in floor.items:

@@ -16,7 +16,9 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 
 也可执行 `sh start.sh`。服务启动时初始化或迁移 `data/smart-home.sqlite3`。可通过 `SMART_HOME_DB_PATH` 指定另一个数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
 
-迁移 007 是开发期破坏性重建：首次启动会清空旧户型、设备、场景、环境、账号和会话数据，不保留旧数据回填。需要保留本地数据时，先备份 `data/smart-home.sqlite3`。
+**迁移 007 会重建开发库并清空旧户型、设备、场景、环境、账号和会话数据。** 升级前请停止旧服务。应用首次升级 v1～v6 库时，先在同目录生成并校验 `<原文件名>.pre007-<随机串>.sqlite3`，日志会显示路径。备份失败则停止升级。新库不自动回填旧数据。需要查看原数据时，请用匹配原版本的后端打开备份的副本。不要直接手动执行 007 脚本，脚本本身不负责备份。
+
+前端 main（`36f2938`）仍使用旧目录、旧版布局和导入格式。新版前端需按[接口约定](docs/reference/backend-architecture.md)同步适配。后端可独立通过 `/api/docs` 测试。
 
 在 `/api/docs` 可用 `POST /api/home` 创建空白户型。请求体 `{"widthCm": 800, "depthCm": 600, "floorCount": 2, "totalHeightCm": 560}` 会生成一栋两层房屋。随后用 `PUT /api/floors/{floorId}/layout` 提交 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；房间携带 `ceilingHeightCm` 和 `vertices`，墙体使用 `start`/`end`，物品和门窗携带稳定 ID、模板、安装方式和几何。请求中的 `revision` 和 `homeRevision` 取自读取接口返回值。模板目录使用 `/api/item-types`。
 
