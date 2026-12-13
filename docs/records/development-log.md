@@ -1,5 +1,24 @@
 # 后端开发与联调记录
 
+## 2026-12-13 后端 PR #6 互评与复测
+
+- [首轮评审](https://github.com/ZheYi101/smart-home-backend/pull/6#pullrequestreview-6318500847)基于 `f0b7b77`。原 9 项单元测试通过。另用临时库复现了场景丢失房间、已归档房间沿用旧环境数据、跨层导入找不到房间、物品高于墙顶和门洞仅端点相邻仍可保存的问题。
+- 修复场景动作的位置索引，保证设备与场景在同一读取事务内各自读取布局和身份。禁用已归档房间 ID。升级旧库前自动备份并校验，备份失败停止升级。007 仍会重建开发库。
+- 跨楼层导入根据目标楼层重新判断房间。墙挂物品校验墙顶高度，门窗按墙面全宽检查相邻关系。单元测试 `python -m unittest discover -s tests -v` 共 16 项通过。
+- 通过 HTTP 在独立临时库验证了 v6 备份可读、v7 重建、场景开灯与运行记录、错误回滚、跨层导入、智能门与电动窗的房间归属、重启后保留布局和开灯状态。SQLite 外键检查通过。
+- 前端 `36f2938` 尚未适配。回放其请求时，查询旧目录返回 404，保存旧布局返回 422。本次只合并后端，前端由组员按[适配要点](../reference/backend-architecture.md#前端适配要点后端-pr-6)另行实现，整体验收待联调。
+
+## 2026-12-13 布局 JSON 重建与后端适配
+
+- 修复并注册迁移 007：原脚本在未删除旧表的情况下重复 `CREATE TABLE device_types`，执行会失败；现改为删除 `device_capabilities`、`device_types` 后重建，并注册为第 7 个迁移。`item_types` 增加 `image_ref`，补回家具模板的示意图和属性 schema。
+- 新 schema 以 `homes.layout_json` 为唯一几何真源：保留 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；`rooms`、`items` 只保存稳定身份和非几何字段，`walls` 表删除。`items.element_kind` 统一区分普通物品、门洞和窗户，门窗身份也落在 `items`。
+- 后端领域模型和校验重写：支持地面、墙面、吊顶三种安装位置；墙面实例旋转固定为 0，安装方向由 `room_id + wall_id` 决定；门洞校验两侧相邻房间，窗户可选 `room_id`；校验房间净高、墙体范围、开口重叠、模板类别和默认安装方式。
+- 保存链路改为事务内的整快照校验：布局 JSON 与 `floors/rooms/items` 身份、设备绑定同事务写入；未出现的房间和元素归档，关联场景动作或处理中命令时拒绝。
+- 接口调整：模板目录改为 `/api/item-types`，模板增加 `elementKind`、`defaultAnchorType`、`renderKey`、`imageRef`；楼层布局和整屋保存增加 `doorways`、`windows`；物品导入导出升为 `formatVersion: 2`。
+- 设备、场景和环境不再读取 `items` 的空间列：由布局 JSON 建立 `itemId → (floorId, roomId)` 索引，设备快照的 `roomId` 允许为空，温控动作在设备未归属房间时返回失败原因。
+- 更新测试：`test_custom_scenes.py` 增加布局 JSON 往返和 007 重建用例；`test_temperature_regression.py` 改用新布局用例构建设备。前端尚未同步，页面仍使用旧字段和旧目录接口。
+- 验证命令：`python -m compileall -q app tests`、`python -m unittest discover -s tests -v`。本次代码提交未执行命令校验，结果待运行后补充。
+
 ## 2026-12-03 修复手动接管与自动温控并发
 
 - 新受理的手动命令会使旧温控操作失效，包括等待执行、等待确认和准备创建会话的操作。同一请求 ID 的重试返回已记录结果。

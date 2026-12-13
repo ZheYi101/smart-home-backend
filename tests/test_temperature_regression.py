@@ -1,17 +1,29 @@
 import asyncio
-import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
 
 from app.application.devices import ManageDevices
+from app.application.layout import (
+    CreateHome,
+    Dimensions,
+    Item,
+    ManageLayout,
+    Point,
+    Room,
+    SaveFloor,
+    Wall,
+    WallPosition,
+)
 from app.application.temperature import TemperatureService, TemperatureSkip
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.devices.simulator import SimulatedDeviceAdapter
-from app.domain.devices import CommandRequest
+from app.domain.devices import CommandRequest, utc_now
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
+from app.persistence.layout import SQLiteLayoutRepository
 from app.persistence.sqlite import SQLiteDatabase
 
 
@@ -24,10 +36,11 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
         path = Path(self._temporary.name) / "smart-home-test.sqlite3"
         self.database = SQLiteDatabase(path)
         self.database.initialize()
-        self._seed(path)
+        self._seed()
 
+        layout_repository = SQLiteLayoutRepository(self.database)
         self.environment = SQLiteEnvironmentRepository(self.database)
-        self.devices = SQLiteDeviceRepository(self.database)
+        self.devices = SQLiteDeviceRepository(self.database, layout_repository.item_locations)
         self.events = EventBus()
         self.adapter = SimulatedDeviceAdapter()
         self.control = DeviceControlService(self.devices, self.adapter, self.events)
@@ -39,53 +52,65 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.control.shutdown)
 
-    @staticmethod
-    def _seed(path: Path) -> None:
-        connection = sqlite3.connect(path)
-        now = "2026-12-02T00:00:00.000Z"
-        connection.execute(
-            "INSERT INTO homes (id, name, boundary_json, default_floor_height_cm, revision) "
-            "VALUES ('home-test', '测试房屋', '[{\"xCm\":0,\"yCm\":0}]', 280, 0)"
+    def _seed(self) -> None:
+        layouts = ManageLayout(SQLiteLayoutRepository(self.database))
+        home = layouts.create(CreateHome(name="测试房屋", width_cm=800, depth_cm=600, floor_count=1))
+        floor = layouts.floor(home.floors[0].id)
+        room = Room(
+            id="room-test",
+            name="客厅",
+            room_type="living",
+            floor_offset_cm=0,
+            ceiling_height_cm=280,
+            vertices=[
+                Point(x_cm=x, y_cm=y) for x, y in [(0, 0), (800, 0), (800, 600), (0, 600)]
+            ],
         )
-        connection.execute(
-            "INSERT INTO floors (id, home_id, level, name, revision, updated_at) "
-            "VALUES ('floor-test', 'home-test', 0, '一层', 0, ?)",
-            (now,),
+        wall = Wall(
+            id="wall-test",
+            start=Point(x_cm=0, y_cm=0),
+            end=Point(x_cm=800, y_cm=0),
+            thickness_cm=14,
+            height_cm=280,
         )
-        connection.execute(
-            "INSERT INTO rooms (id, floor_id, name, boundary_json) "
-            "VALUES ('room-test', 'floor-test', '客厅', '[{\"xCm\":0,\"yCm\":0}]')"
-        )
-        connection.execute(
-            "INSERT INTO items "
-            "(id, floor_id, room_id, furniture_type_id, name, x_cm, y_cm, z_cm, "
-            " rotation_deg, width_cm, depth_cm, height_cm, properties_json) "
-            "VALUES ('item-test', 'floor-test', 'room-test', 'builtin.air-conditioner', "
-            " '空调', 100, 100, 14, 0, 90, 28, 28, '{}')"
-        )
-        connection.execute(
-            "INSERT INTO devices "
-            "(id, item_id, device_type_id, online, state_json, version, updated_at) "
-            "VALUES ('device-test', 'item-test', 'builtin.air_conditioner', 1, ?, 0, ?)",
-            (
-                '{"power": false, "mode": "cool", "targetTemperature": 24, "fanSpeed": "auto"}',
-                now,
-            ),
-        )
-        connection.execute(
-            "INSERT INTO scene_runs "
-            "(id, scene_id, request_id, actor_id, status, version, config_snapshot_json, "
-            " context_json, created_at) "
-            "VALUES ('run-test', 'scene-home', 'request-test', 'system-demo', "
-            " 'succeeded', 0, '{}', '{}', ?)",
-            (now,),
-        )
-        connection.commit()
-        connection.close()
+        floor = layouts.save_floor(floor.id, SaveFloor(
+            revision=floor.revision,
+            home_revision=floor.home_revision,
+            rooms=[room],
+            walls=[wall],
+            doorways=[],
+            windows=[],
+            items=[
+                Item(
+                    id="item-test",
+                    item_type_id="builtin.air-conditioner",
+                    name="空调",
+                    anchor_type="wall",
+                    room_id="room-test",
+                    wall_id="wall-test",
+                    dimensions=Dimensions(width_cm=90, depth_cm=28, height_cm=28),
+                    position=WallPosition(offset_cm=300, z_cm=220),
+                ),
+            ],
+        ))
+        self.device_id = floor.items[0].device_id
+        assert self.device_id is not None
+        with closing(self.database.connect()) as connection, connection:
+            connection.execute("""
+                UPDATE devices SET state_json = json_set(state_json, '$.targetTemperature', 24)
+                WHERE id = ?
+            """, (self.device_id,))
+            connection.execute("""
+                INSERT INTO scene_runs
+                    (id, scene_id, request_id, actor_id, status, version,
+                     config_snapshot_json, context_json, created_at)
+                VALUES ('run-test', 'scene-home', 'request-test', 'system-demo',
+                        'succeeded', 0, '{}', '{}', ?)
+            """, (utc_now(),))
 
     async def test_recheck_turn_on_applies_session_target(self) -> None:
         self.environment.add_sample("room-test", 25.5, 36.0, 75.0, "summer", "test")
-        device = self.devices.get("device-test")
+        device = self.devices.get(self.device_id)
         self.assertIsNotNone(device)
 
         details = await self.temperature.start(
@@ -95,25 +120,25 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
             {"coolTargetC": 26, "heatTargetC": 20, "freshnessMinutes": 30},
         )
         self.assertEqual(details["targetC"], 26.0)
-        snapshot = self.devices.get("device-test")
+        snapshot = self.devices.get(self.device_id)
         self.assertIsNotNone(snapshot)
         self.assertFalse(snapshot.values["power"])
         self.assertEqual(snapshot.values["targetTemperature"], 24)
 
-        session = self.environment.active_session_for_device("device-test")
+        session = self.environment.active_session_for_device(self.device_id)
         self.assertIsNotNone(session)
         self.assertEqual(session.target_c, 26.0)
 
         self.environment.add_sample("room-test", 28.0, 36.0, 75.0, "summer", "test")
         await self.temperature.recheck_room("room-test")
 
-        snapshot = self.devices.get("device-test")
+        snapshot = self.devices.get(self.device_id)
         self.assertIsNotNone(snapshot)
         self.assertTrue(snapshot.values["power"])
         self.assertEqual(snapshot.values["mode"], "cool")
         self.assertAlmostEqual(float(snapshot.values["targetTemperature"]), 26.0)
 
-        session = self.environment.active_session_for_device("device-test")
+        session = self.environment.active_session_for_device(self.device_id)
         self.assertIsNotNone(session)
         self.assertIsNotNone(session.last_decision)
         self.assertEqual(session.last_decision["action"], "turn_on")
@@ -135,19 +160,19 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
     async def _start_cooling(self, indoor: float) -> dict[str, object]:
         self.environment.add_sample("room-test", indoor, 36, 75, "summer", "test")
         return await self.temperature.start(
-            self.manual.snapshot("device-test"), "room-test", "run-test",
+            self.manual.snapshot(self.device_id), "room-test", "run-test",
             {"coolTargetC": 26, "heatTargetC": 20, "freshnessMinutes": 30},
         )
 
     async def _manual_off(self, request_id: str):
-        return await self.manual.submit("device-test", CommandRequest(
+        return await self.manual.submit(self.device_id, CommandRequest(
             request_id=request_id, capability="power", value=False,
         ))
 
     async def _wait_manual_success(self, request_id: str) -> None:
         async with asyncio.timeout(5):
             while True:
-                record = self.manual.command("device-test", request_id)
+                record = self.manual.command(self.device_id, request_id)
                 if record.status in {"succeeded", "failed", "timed_out"}:
                     self.assertEqual(record.status, "succeeded")
                     return
@@ -166,7 +191,7 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
             await recheck
             await self._wait_manual_success("manual-during-recheck")
 
-        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        self.assertFalse(self.manual.snapshot(self.device_id).values["power"])
         self.assertEqual(self.temperature.sessions(), [])
         statuses = []
         while not queue.empty():
@@ -187,7 +212,7 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
                 await start
             await self._wait_manual_success("manual-during-start")
 
-        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        self.assertFalse(self.manual.snapshot(self.device_id).values["power"])
         self.assertEqual(self.temperature.sessions(), [])
         while not queue.empty():
             event = queue.get_nowait()
@@ -219,6 +244,6 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(previous, latest)
 
-        self.assertFalse(self.manual.snapshot("device-test").values["power"])
+        self.assertFalse(self.manual.snapshot(self.device_id).values["power"])
         session = self.temperature.sessions()[0]
         self.assertEqual(session.last_decision["indoorTemperature"], 25.0)

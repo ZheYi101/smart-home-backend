@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 import json
 import sqlite3
@@ -7,8 +8,10 @@ import sqlite3
 from app.domain.devices import CommandRecord, DeviceSnapshot, HistoryEntry, utc_now
 from app.persistence.sqlite import SQLiteDatabase
 
+LocationIndex = Callable[[sqlite3.Connection], dict[str, tuple[str, str | None]]]
+
 DEVICE_QUERY = """
-    SELECT d.id AS device_id, d.item_id, i.floor_id, i.room_id,
+    SELECT d.id AS device_id, d.item_id,
            d.device_type_id AS type_id, i.name, d.online, d.state_json,
            d.version, d.updated_at
     FROM devices AS d
@@ -16,12 +19,13 @@ DEVICE_QUERY = """
 """
 
 
-def _snapshot(row) -> DeviceSnapshot:
+def _snapshot(row, location: tuple[str, str | None] | None) -> DeviceSnapshot:
+    floor_id, room_id = location if location is not None else ("", None)
     return DeviceSnapshot(
         device_id=row["device_id"],
         item_id=row["item_id"],
-        floor_id=row["floor_id"],
-        room_id=row["room_id"],
+        floor_id=floor_id,
+        room_id=room_id,
         type_id=row["type_id"],
         name=row["name"],
         online=bool(row["online"]),
@@ -32,8 +36,16 @@ def _snapshot(row) -> DeviceSnapshot:
 
 
 class SQLiteDeviceRepository:
-    def __init__(self, database: SQLiteDatabase) -> None:
+    def __init__(
+        self,
+        database: SQLiteDatabase,
+        item_locations: LocationIndex | None = None,
+    ) -> None:
         self._database = database
+        self._item_locations = item_locations
+
+    def _locations(self, connection: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
+        return {} if self._item_locations is None else self._item_locations(connection)
 
     def list(
         self,
@@ -43,30 +55,34 @@ class SQLiteDeviceRepository:
     ) -> list[DeviceSnapshot]:
         query = DEVICE_QUERY + " WHERE d.archived_at IS NULL AND i.archived_at IS NULL"
         parameters: list[object] = []
-        if floor_id is not None:
-            query += " AND i.floor_id = ?"
-            parameters.append(floor_id)
-        if room_id is not None:
-            query += " AND i.room_id = ?"
-            parameters.append(room_id)
         if type_id is not None:
             query += " AND d.device_type_id = ?"
             parameters.append(type_id)
         query += " ORDER BY i.name, d.id"
         with closing(self._database.connect()) as connection:
-            return [_snapshot(row) for row in connection.execute(query, parameters)]
+            connection.execute("BEGIN")
+            locations = self._locations(connection)
+            rows = connection.execute(query, parameters).fetchall()
+        snapshots = [_snapshot(row, locations.get(row["item_id"])) for row in rows]
+        if floor_id is not None:
+            snapshots = [snapshot for snapshot in snapshots if snapshot.floor_id == floor_id]
+        if room_id is not None:
+            snapshots = [snapshot for snapshot in snapshots if snapshot.room_id == room_id]
+        return snapshots
 
     def get(self, device_id: str) -> DeviceSnapshot | None:
         with closing(self._database.connect()) as connection:
+            connection.execute("BEGIN")
             return self._get_with(connection, device_id)
 
-    @staticmethod
-    def _get_with(connection, device_id: str) -> DeviceSnapshot | None:
+    def _get_with(self, connection, device_id: str) -> DeviceSnapshot | None:
         row = connection.execute(
             DEVICE_QUERY + " WHERE d.id = ? AND d.archived_at IS NULL AND i.archived_at IS NULL",
             (device_id,),
         ).fetchone()
-        return None if row is None else _snapshot(row)
+        if row is None:
+            return None
+        return _snapshot(row, self._locations(connection).get(row["item_id"]))
 
     def capability(self, device_id: str, capability: str) -> dict | None:
         with closing(self._database.connect()) as connection:

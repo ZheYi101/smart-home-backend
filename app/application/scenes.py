@@ -255,6 +255,8 @@ class ManageScenes:
         device = self._devices.get(action.device_id)
         if device is None:
             return "failed", "温控设备不存在", {}
+        if device.room_id is None:
+            return "failed", "温控设备未归属房间", {}
         strategy = action.parameters.get("strategy")
         details = await self._temperature.start(
             device,

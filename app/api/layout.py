@@ -4,22 +4,22 @@ from fastapi.responses import JSONResponse
 
 from app.application.layout import (
     CreateDeviceType,
-    CreateFurnitureType,
     CreateHome,
+    CreateItemType,
     DeviceType,
     ExportItems,
     FloorView,
-    FurnitureType,
     HomeView,
     ImportItems,
+    ItemType,
     LayoutError,
     LayoutModel,
     ManageLayout,
     MoveItem,
     SaveDeviceType,
     SaveFloor,
-    SaveFurnitureType,
     SaveHome,
+    SaveItemType,
 )
 
 
@@ -27,8 +27,8 @@ class FloorList(LayoutModel):
     items: list[FloorView]
 
 
-class FurnitureCatalog(LayoutModel):
-    items: list[FurnitureType]
+class ItemTypeCatalog(LayoutModel):
+    items: list[ItemType]
 
 
 class DeviceTypeCatalog(LayoutModel):
@@ -88,17 +88,17 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def import_items(floorId: str, request: ImportItems) -> FloorView:
         return layout.import_items(floorId, request)
 
-    @router.get("/furniture-types")
-    def list_furniture_types() -> FurnitureCatalog:
-        return FurnitureCatalog(items=layout.furniture_types())
+    @router.get("/item-types")
+    def list_item_types() -> ItemTypeCatalog:
+        return ItemTypeCatalog(items=layout.item_types())
 
-    @router.post("/furniture-types", status_code=status.HTTP_201_CREATED)
-    def create_furniture_type(request: CreateFurnitureType) -> FurnitureType:
-        return layout.create_furniture_type(request)
+    @router.post("/item-types", status_code=status.HTTP_201_CREATED)
+    def create_item_type(request: CreateItemType) -> ItemType:
+        return layout.create_item_type(request)
 
-    @router.put("/furniture-types/{typeId}")
-    def update_furniture_type(typeId: str, request: SaveFurnitureType) -> FurnitureType:
-        return layout.update_furniture_type(typeId, request)
+    @router.put("/item-types/{typeId}")
+    def update_item_type(typeId: str, request: SaveItemType) -> ItemType:
+        return layout.update_item_type(typeId, request)
 
     @router.get("/device-types")
     def list_device_types() -> DeviceTypeCatalog:

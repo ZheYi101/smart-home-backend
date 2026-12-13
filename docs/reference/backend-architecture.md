@@ -56,16 +56,16 @@ flowchart TB
 | 方法与路径 | 用途与返回约定 |
 | --- | --- |
 | `POST /api/auth/login` · `GET /api/auth/me` · `POST /api/auth/logout` | 登录签发 HttpOnly 同源会话 Cookie，`me` 返回当前用户和角色，退出撤销会话并返回 204。写操作校验请求来源。 |
-| `POST /api/home` · `GET /api/home` | 创建或查看房屋。创建时可传长宽、轮廓、总高和楼层数。返回房屋和各层布局，包括计算得到的层高、标高和房屋总高。 |
-| `PUT /api/home` | 提交 `name`、`revision`、`boundary`、`defaultFloorHeightCm` 和 `floors`。已有楼层携带楼层修订号，新增楼层按数组顺序追加。可选 `targetTotalHeightCm` 将差额均摊给各层。各层草稿需包含 `id`、`name`、`rooms`、`walls`、`items`，可传 `boundaryOverride` 与 `heightOverrideCm`。整栋布局原子保存。 |
+| `POST /api/home` · `GET /api/home` | 创建或查看房屋。创建时可传长宽、轮廓、总高和楼层数。返回房屋和每层五类数组，并按稳定 ID 合并房间名称、物品模板/属性、门窗身份和 `deviceId`，另含计算得到的层高、标高和房屋总高。 |
+| `PUT /api/home` | 提交 `name`、`revision`、`boundary`、`defaultFloorHeightCm` 和 `floors`。已有楼层携带楼层修订号，新增楼层按数组顺序追加。可选 `targetTotalHeightCm` 将差额均摊给各层。各层草稿包含 `{id, name, revision?, boundary?, heightCm?, rooms, walls, doorways, windows, items}`，整栋布局原子保存。 |
 | `GET /api/floors` | 按楼层顺序返回 `{items: [...]}`。还未创建房屋时列表为空。 |
-| `GET /api/floors/{floorId}/layout` | 返回 `{id, revision, homeRevision, rooms, walls, items, ...}`。`items[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
-| `PUT /api/floors/{floorId}/layout` | 提交 `{revision, homeRevision, rooms, walls, items}`。全量草稿服务端按稳定 ID 求差并原子保存。版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
-| `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, homeRevision, xCm, yCm}`，可选 `zCm`。沿用同一版本与房间归属校验，成功返回更新后的楼层布局。 |
-| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:1, sourceFloorId, items}`，不包含设备绑定。导入 `{revision, homeRevision, formatVersion:1, items}`，校验 ID 冲突、房间、类型、尺寸与坐标后整批追加，设备绑定由服务端重建，返回更新后的布局。 |
-| `GET /api/furniture-types` · `POST /api/furniture-types` · `PUT /api/furniture-types/{typeId}` | 读取目录，管理员新增和更新模板。模板携带示意图、默认尺寸、`configSchema`、`deviceTypeId` 和能力描述。 |
+| `GET /api/floors/{floorId}/layout` | 返回 `{id, name, level, elevationCm, heightCm, revision, homeRevision, boundary, rooms, walls, doorways, windows, items}`。`items[].deviceId`、`doorways[].deviceId`、`windows[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
+| `PUT /api/floors/{floorId}/layout` | 提交 `{revision, homeRevision, rooms, walls, doorways, windows, items}`。全量草稿服务端按稳定 ID 求差并原子保存；版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
+| `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, homeRevision, position, roomId?, wallId?}`。`position` 按 anchor 使用地面 `{xCm, yCm, zCm}`、沿墙 `{offsetCm, zCm}` 或吊顶 `{xCm, yCm, offsetFromCeilingCm}`。沿用同一版本与几何校验，返回更新后的楼层布局。 |
+| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:2, sourceFloorId, items}`，不包含设备绑定；物品携带 `anchorType`、`roomId`、`wallId`、`dimensions` 和 `position`。导入 `{revision, homeRevision, formatVersion:2, items}`，校验 ID 冲突、房间、模板、安装方式与几何后整批追加，设备绑定由服务端重建。 |
+| `GET /api/item-types` · `POST /api/item-types` · `PUT /api/item-types/{typeId}` | 读取家具、门洞和窗户模板，管理员新增和更新。模板携带 `elementKind`、默认尺寸、`imageRef`、`configSchema`、`defaultAnchorType`、程序化 `renderKey`、可选 `deviceTypeId` 和能力描述。 |
 | `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由管理员注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |
-| `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、`typeId` 筛选。设备状态包含 `deviceId, itemId, floorId, roomId, typeId, name, online, values, version, updatedAt`。 |
+| `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、`typeId` 筛选。空间归属由 `homes.layout_json` 推导，不读 `items` 空间列；未指定房间的窗户 `roomId` 为 `null`。设备状态包含 `deviceId, itemId, floorId, roomId, typeId, name, online, values, version, updatedAt`。 |
 | `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status, capability, value}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
 | `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
 | `POST /api/simulation/devices/{deviceId}/online` · `POST /api/simulation/devices/{deviceId}/fault` | 本机演示用：切换模拟设备在线状态，或注入下一次执行失败和延迟，用于验证离线、失败和确认超时反馈。 |
@@ -75,6 +75,26 @@ flowchart TB
 | `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。未采样的房间也会返回，便于演示注入。 |
 | `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
 | `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |
+
+### 前端适配要点（后端 PR #6）
+
+前端 `36f2938` 仍使用旧协议。后端合并后需要前端另行适配，联调时请使用临时数据库。
+
+| 调用 | 新版约定 |
+| --- | --- |
+| 模板目录 | 使用 `/api/item-types`，按 `elementKind` 区分普通物品、门洞、窗户，保留 `defaultAnchorType` 和 `renderKey`。 |
+| 保存楼层 | 房间用 `vertices` 和 `ceilingHeightCm`，墙用 `start` 和 `end`。提交完整的五类数组，遗漏的元素会按删除处理。 |
+| 布放物品 | 使用 `itemTypeId`、`roomId`、`anchorType`、`dimensions` 和 `position`。墙挂物品另传 `wallId`，高度以房间地面为基准，计入地面偏移后顶部不能超过墙顶。 |
+| 导入导出 | 使用 `formatVersion: 2`。复制物品先分配未使用的 ID。后端按完整占地重新判断地面和吊顶物品的目标房间。墙挂物品要指定目标层的有效墙 ID。若两侧都有房间，须传目标侧的房间 ID。无法确定唯一房间返回 `422 IMPORT_ROOM_UNRESOLVED`，不写入整批数据。 |
+| 设备和场景 | 两者按相同的物品 ID 查找房间。门洞使用 `roomIds[0]`，未指定房间的窗户返回 `roomId: null`。房间和元素归档后不可复用 ID。 |
+
+### 布局 JSON 与稳定 ID
+
+- `homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门窗和物品位置的唯一持久化来源。JSON 保留 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；房间名称、物品模板/属性、门窗名称和 `deviceId` 在关系表中，由读取接口合并。
+- `floors[].id`、`rooms[].id`、`items[].id` 是稳定业务 ID；`doorways[].id`、`windows[].id` 与 `items[].id` 共用统一身份表，由 `items.element_kind` 判别。`walls[].id` 只在当前快照内有效，可随重画、拆分、合并重建，不作为跨版本身份。
+- 地面物品使用 `{xCm, yCm, zCm}`；墙面物品使用 `roomId + wallId` 和 `{offsetCm, zCm}`，实例旋转角固定为 0，朝向由墙体决定；吊顶物品使用 `{xCm, yCm, offsetFromCeilingCm}`。门洞必须记录两侧相邻房间 `roomIds`；窗户 `roomId` 可选。
+- 读取时把 JSON 几何与 `floors/rooms/items/devices` 身份合并为 API 视图，并建立 `itemId → (floorId, roomId)` 索引供设备、场景和环境使用。保存时在 `BEGIN IMMEDIATE` 事务中校验 `revision`、schema/坐标版本、全屋 ID 唯一性、房间/墙/门窗/锚点几何、模板类别与安装方式，再分别写入 JSON 和身份表；任一失败整单回滚。
+- 未出现在新快照中的房间、物品和门窗按归档处理，关联场景动作或处理中命令时拒绝归档；墙可随快照整体替换。配置了 `deviceTypeId` 的模板在保存时由服务端创建设备，设备确认状态和命令仍走原有控制流程。
 
 基础户型、目录和设备接口现供本机联调。接入账号后，未登录返回 401，权限不足返回 403。目标不存在返回 404，保存版本或幂等键冲突返回 409，字段或引用违规返回 422。命令被接收后的离线、故障、超时属于执行结果，包含在命令详情或 WS 消息。重复使用有效 `requestId` 必须携带原意图，并绑定原调用人。若命令已完成且操作者要重新执行，发新 ID。设备模拟接口仅用于本机演示，正式环境应限制为管理员或移除。
 
