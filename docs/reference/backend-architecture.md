@@ -76,6 +76,18 @@ flowchart TB
 | `POST /api/simulation/environment` | 管理员提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
 | `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |
 
+### 前端适配要点（后端 PR #6）
+
+前端 `36f2938` 仍使用旧协议。后端合并后需要前端另行适配，联调时请使用临时数据库。
+
+| 调用 | 新版约定 |
+| --- | --- |
+| 模板目录 | 使用 `/api/item-types`，按 `elementKind` 区分普通物品、门洞、窗户，保留 `defaultAnchorType` 和 `renderKey`。 |
+| 保存楼层 | 房间用 `vertices` 和 `ceilingHeightCm`，墙用 `start` 和 `end`。提交完整的五类数组，遗漏的元素会按删除处理。 |
+| 布放物品 | 使用 `itemTypeId`、`roomId`、`anchorType`、`dimensions` 和 `position`。墙挂物品另传 `wallId`，高度以房间地面为基准，计入地面偏移后顶部不能超过墙顶。 |
+| 导入导出 | 使用 `formatVersion: 2`。复制物品先分配未使用的 ID。后端按完整占地重新判断地面和吊顶物品的目标房间。墙挂物品要指定目标层的有效墙 ID。若两侧都有房间，须传目标侧的房间 ID。无法确定唯一房间返回 `422 IMPORT_ROOM_UNRESOLVED`，不写入整批数据。 |
+| 设备和场景 | 两者按相同的物品 ID 查找房间。门洞使用 `roomIds[0]`，未指定房间的窗户返回 `roomId: null`。房间和元素归档后不可复用 ID。 |
+
 ### 布局 JSON 与稳定 ID
 
 - `homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门窗和物品位置的唯一持久化来源。JSON 保留 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；房间名称、物品模板/属性、门窗名称和 `deviceId` 在关系表中，由读取接口合并。

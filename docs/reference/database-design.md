@@ -102,7 +102,8 @@
 - 地面 item 的 `position` 为 `{x_cm, y_cm, z_cm}`，`z_cm` 是物品几何中心相对房间地面的高度；底面落地时 `z_cm = height_cm / 2`。
 - 墙面 item 的 `position` 为 `{offset_cm, z_cm}`，并通过 `room_id + wall_id` 唯一确定朝向房间的一侧；`offset_cm` 是中心沿 `start → end` 的投影，`z_cm` 是中心距房间地面的高度。实例 `rotation_deg` 必须为 0，朝向由墙体决定。
 - 吊顶 item 的 `position` 为 `{x_cm, y_cm, offset_from_ceiling_cm}`，后者是中心到天花板的竖直距离，向下为正；顶部贴天花板时等于 `height_cm / 2`。
-- 门洞记录两侧稳定 `room_ids`；窗户的 `room_id` 可选，省略时只作为墙面开口，不建立房间归属。
+- 墙挂物品的顶部相对楼层的高度为 `floor_offset_cm + z_cm + height_cm / 2`，不得超过所属墙体的高度。
+- 门洞记录两侧不同的稳定 `room_ids`。门洞在墙体两侧的全宽线段须分别落在两间房内。窗户的 `room_id` 可选，提供时检查同一侧全宽相邻，省略时不建立房间归属。
 
 ### 保存与一致性
 

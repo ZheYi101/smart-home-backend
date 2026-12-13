@@ -557,15 +557,17 @@ def _point_on_wall(wall: Wall, offset: float) -> tuple[float, float]:
     return wall.start.x_cm + dx / length * offset, wall.start.y_cm + dy / length * offset
 
 
-def _opening_segment(wall: Wall, offset: float, width: float) -> LineString:
-    start_x, start_y = _point_on_wall(wall, offset - width / 2)
-    end_x, end_y = _point_on_wall(wall, offset + width / 2)
-    return LineString([(start_x, start_y), (end_x, end_y)])
-
-
-def _wall_side(wall: Wall, point: ShapelyPoint) -> float:
-    dx, dy, _ = _wall_frame(wall)
-    return dx * (point.y - wall.start.y_cm) - dy * (point.x - wall.start.x_cm)
+def _adjacent_sides(wall: Wall, offset: float, width: float, room: Polygon) -> set[int]:
+    """沿开口全宽检查墙的两个侧面，兼容凹形房间与任意墙体方向。"""
+    dx, dy, length = _wall_frame(wall)
+    endpoints = [_point_on_wall(wall, offset + sign * width / 2) for sign in (-1, 1)]
+    sides = set()
+    for sign in (-1, 1):
+        scale = sign * wall.thickness_cm / (2 * length)
+        face = LineString([(x - dy * scale, y + dx * scale) for x, y in endpoints])
+        if room.covers(face):
+            sides.add(sign)
+    return sides
 
 
 def _item_footprint(
@@ -664,6 +666,10 @@ def _check_item(
                 or item.position.offset_cm + item.dimensions.width_cm / 2 > length + EPSILON):
             raise LayoutError("WALL_ITEM_OUTSIDE_WALL", "墙面物品超出墙段长度",
                               itemId=item.id, wallId=wall.id)
+        top = room.floor_offset_cm + item.position.z_cm + item.dimensions.height_cm / 2
+        if top > wall.height_cm + EPSILON:
+            raise LayoutError("WALL_ITEM_OUTSIDE_WALL", "墙面物品高出墙顶",
+                              itemId=item.id, wallId=wall.id)
         footprint = _wall_item_footprint(wall, room_polygon, item)
     else:
         if not isinstance(item.position, CeilingPosition) or item.wall_id is not None:
@@ -705,21 +711,15 @@ def _check_doorway(
                           elementId=doorway.id, wallId=doorway.wall_id)
     _check_opening_span(doorway, wall)
     _check_opening_vertical(doorway, wall)
-    segment = _opening_segment(wall, doorway.offset_cm, doorway.width_cm)
-    polygons: list[Polygon] = []
+    sides: list[set[int]] = []
     for room_id in doorway.room_ids:
         room_polygon = rooms.get(room_id)
         if room_polygon is None:
             raise LayoutError("UNKNOWN_ROOM", "门洞两侧房间不存在",
                               elementId=doorway.id, roomId=room_id)
-        if room_polygon.distance(segment) > wall.thickness_cm + 1:
-            raise LayoutError("ROOM_NOT_ADJACENT", "门洞两侧房间必须与开口相邻",
-                              elementId=doorway.id, roomId=room_id)
-        polygons.append(room_polygon)
-    left_side = _wall_side(wall, polygons[0].representative_point())
-    right_side = _wall_side(wall, polygons[1].representative_point())
-    if left_side * right_side >= 0:
-        raise LayoutError("ROOM_NOT_ADJACENT", "门洞两侧房间必须分居墙体两侧",
+        sides.append(_adjacent_sides(wall, doorway.offset_cm, doorway.width_cm, room_polygon))
+    if doorway.room_ids[0] == doorway.room_ids[1] or not any(-side in sides[1] for side in sides[0]):
+        raise LayoutError("ROOM_NOT_ADJACENT", "门洞全宽须与墙体两侧不同的房间相邻",
                           elementId=doorway.id, roomIds=doorway.room_ids)
 
 
@@ -739,9 +739,8 @@ def _check_window(
         if room_polygon is None:
             raise LayoutError("UNKNOWN_ROOM", "窗户所属房间不存在",
                               elementId=window.id, roomId=window.room_id)
-        segment = _opening_segment(wall, window.offset_cm, window.width_cm)
-        if room_polygon.distance(segment) > wall.thickness_cm + 1:
-            raise LayoutError("ROOM_NOT_ADJACENT", "窗户必须与所属房间相邻",
+        if not _adjacent_sides(wall, window.offset_cm, window.width_cm, room_polygon):
+            raise LayoutError("ROOM_NOT_ADJACENT", "窗户全宽须与所属房间相邻",
                               elementId=window.id, roomId=window.room_id)
 
 
@@ -866,6 +865,29 @@ def view(home: HomeLayout) -> HomeView:
                     total_height_cm=elevation,
                     width_cm=max(x_values) - min(x_values),
                     depth_cm=max(y_values) - min(y_values))
+
+
+def _import_item(item: Item, rooms: dict[str, Polygon], walls: dict[str, Wall]) -> Item:
+    # 源房间编号只在目标层也存在时才能作为墙面朝向提示。
+    if isinstance(item.position, WallPosition):
+        wall = walls.get(item.wall_id) if item.wall_id else None
+        if wall is None:
+            raise LayoutError("UNKNOWN_WALL", "请指定目标楼层的墙体",
+                              itemId=item.id, wallId=item.wall_id)
+        candidates = [
+            room_id for room_id, polygon in rooms.items()
+            if _adjacent_sides(wall, item.position.offset_cm, item.dimensions.width_cm, polygon)
+        ]
+        if item.room_id in candidates:
+            candidates = [item.room_id]
+    else:
+        footprint = _item_footprint(item.position.x_cm, item.position.y_cm,
+                                    item.dimensions, item.rotation_deg)
+        candidates = [room_id for room_id, polygon in rooms.items() if polygon.covers(footprint)]
+    if len(candidates) != 1:
+        raise LayoutError("IMPORT_ROOM_UNRESOLVED", "无法唯一确定目标楼层的房间",
+                          itemId=item.id, roomIds=candidates)
+    return item.model_copy(update={"room_id": candidates[0], "device_id": None})
 
 
 class ManageLayout:
@@ -1086,7 +1108,9 @@ class ManageLayout:
             for item in request.items:
                 if item.id in existing:
                     raise LayoutError("ITEM_ID_CONFLICT", "导入物品标识已存在", 409, itemId=item.id)
-            imported = [item.model_copy(update={"device_id": None}) for item in request.items]
+            rooms = {room.id: boundary_polygon(room.vertices) for room in floor.rooms}
+            walls = {wall.id: wall for wall in floor.walls}
+            imported = [_import_item(item, rooms, walls) for item in request.items]
             return floor.model_copy(update={"items": [*floor.items, *imported]})
 
         return self._edit_floor(floor_id, request.home_revision, request.revision, append)
