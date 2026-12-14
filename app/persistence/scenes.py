@@ -35,7 +35,7 @@ ACTION_QUERY = """
 """
 
 RUN_QUERY = """
-    SELECT r.id, r.scene_id, r.request_id, r.status, r.version, r.context_json,
+    SELECT r.id, r.scene_id, r.request_id, r.actor_id, r.status, r.version, r.context_json,
            r.reason, r.created_at, r.finished_at,
            coalesce(json_extract(r.config_snapshot_json, '$.name'), s.name) AS scene_name,
            s.kind AS scene_kind
@@ -276,6 +276,7 @@ class SQLiteSceneRepository:
     @staticmethod
     def _run_from(row, steps=None) -> SceneRun:
         return SceneRun(
+            actor_id=row["actor_id"],
             id=row["id"],
             scene_id=row["scene_id"],
             scene_name=row["scene_name"],

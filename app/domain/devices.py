@@ -29,6 +29,8 @@ class DeviceSnapshot(DeviceModel):
 
 
 class CommandRecord(DeviceModel):
+    actor_id: str | None = Field(default=None, exclude=True)
+    source: str = Field(default="manual", exclude=True)
     request_id: str
     device_id: str
     capability: str

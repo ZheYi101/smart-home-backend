@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Query, Request, status
+from fastapi import Depends, APIRouter, Query, Request, status
 from fastapi.responses import JSONResponse
 
+from app.api.auth import require_admin
 from app.application.scenes import ManageScenes
 from app.application.temperature import TemperatureService
 from app.domain.environment import TemperatureSessionList
@@ -30,17 +31,17 @@ def build_scene_router(scenes: ManageScenes, temperature: TemperatureService) ->
     def list_scenes() -> SceneList:
         return SceneList(items=scenes.list())
 
-    @router.post("/scenes", status_code=status.HTTP_201_CREATED)
+    @router.post("/scenes", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
     def create_scene(request: CreateScene) -> Scene:
         return scenes.create(request)
 
-    @router.put("/scenes/{sceneId}")
+    @router.put("/scenes/{sceneId}", dependencies=[Depends(require_admin)])
     def save_scene(sceneId: str, request: SaveScene) -> Scene:
         return scenes.save(sceneId, request)
 
     @router.post("/scenes/{sceneId}/run", status_code=status.HTTP_202_ACCEPTED)
-    async def run_scene(sceneId: str, request: RunScene) -> SceneRunAccepted:
-        return scenes.run(sceneId, request)
+    async def run_scene(sceneId: str, request: RunScene, http: Request) -> SceneRunAccepted:
+        return scenes.run(sceneId, request, actor_id=http.state.user.id)
 
     @router.get("/scenes/{sceneId}/runs")
     def scene_runs(

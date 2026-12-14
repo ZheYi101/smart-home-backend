@@ -114,12 +114,14 @@ class SQLiteDeviceRepository:
     @staticmethod
     def _command_with(connection, device_id: str, request_id: str) -> CommandRecord | None:
         row = connection.execute("""
-            SELECT request_id, device_id, capability_key, value_json, status, reason
+            SELECT request_id, device_id, actor_id, source, capability_key, value_json, status, reason
             FROM device_commands WHERE device_id = ? AND request_id = ?
         """, (device_id, request_id)).fetchone()
         if row is None:
             return None
         return CommandRecord(
+            actor_id=row["actor_id"],
+            source=row["source"],
             request_id=row["request_id"],
             device_id=row["device_id"],
             capability=row["capability_key"],
@@ -135,15 +137,16 @@ class SQLiteDeviceRepository:
         capability: str,
         value: object,
         source: str = "manual",
+        actor_id: str | None = None,
     ) -> tuple[CommandRecord, bool]:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 connection.execute("""
                     INSERT INTO device_commands
-                        (device_id, request_id, source, capability_key, value_json, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, 'pending', ?)
-                """, (device_id, request_id, source, capability,
+                        (device_id, request_id, actor_id, source, capability_key, value_json, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """, (device_id, request_id, actor_id, source, capability,
                       json.dumps(value, ensure_ascii=False), utc_now()))
             except sqlite3.IntegrityError:
                 existing = self._command_with(connection, device_id, request_id)

@@ -3,9 +3,13 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 
+from app.api.auth import access_error, build_auth_router, require_user
+from app.application.accounts import Accounts
+from app.domain.accounts import AccessError
+from app.persistence.accounts import SQLiteAccounts
 from app.api.devices import build_device_router, device_error
 from app.api.environment import build_environment_router
 from app.api.health import build_health_router
@@ -67,14 +71,34 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
         redoc_url=None,
     )
+    accounts = Accounts(SQLiteAccounts(database))
+    app.state.accounts = accounts
+    app.add_exception_handler(AccessError, access_error)
     app.add_exception_handler(LayoutError, layout_error)
     app.add_exception_handler(DeviceError, device_error)
     app.add_exception_handler(SceneError, scene_error)
     app.add_exception_handler(RequestValidationError, invalid_request)
     app.include_router(build_health_router(GetSystemHealth(database)), prefix="/api")
-    app.include_router(build_layout_router(ManageLayout(layout_repository)), prefix="/api")
-    app.include_router(build_device_router(devices), prefix="/api")
-    app.include_router(build_scene_router(scenes, temperature), prefix="/api")
-    app.include_router(build_environment_router(environment), prefix="/api")
-    app.include_router(build_state_router(events, device_repository))
+    app.include_router(build_auth_router(accounts), prefix="/api")
+    signed_in = [Depends(require_user)]
+    for router in (build_layout_router(ManageLayout(layout_repository)), build_device_router(devices),
+                   build_scene_router(scenes, temperature), build_environment_router(environment)):
+        app.include_router(router, prefix="/api", dependencies=signed_in)
+    app.include_router(build_state_router(events, device_repository, accounts))
+
+    @app.middleware("http")
+    async def changed(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        if request.method in {"POST", "PUT", "PATCH"} and 200 <= response.status_code < 300:
+            path = request.url.path
+            if path == "/api/home" or path.startswith("/api/floors/"):
+                events.publish("workspace.changed", {"scope": "layout"})
+            elif path.startswith(("/api/item-types", "/api/device-types")):
+                events.publish("workspace.changed", {"scope": "catalog"})
+            elif path == "/api/scenes" or (path.startswith("/api/scenes/") and request.method == "PUT"):
+                events.publish("workspace.changed", {"scope": "scenes"})
+        return response
+
     return app

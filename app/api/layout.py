@@ -1,7 +1,8 @@
-from fastapi import APIRouter, Request, status
+from fastapi import Depends, APIRouter, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.api.auth import require_admin
 from app.application.layout import (
     CreateDeviceType,
     CreateHome,
@@ -56,11 +57,11 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def read_home() -> HomeView:
         return layout.read()
 
-    @router.post("/home", status_code=status.HTTP_201_CREATED)
+    @router.post("/home", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
     def create_home(request: CreateHome) -> HomeView:
         return layout.create(request)
 
-    @router.put("/home")
+    @router.put("/home", dependencies=[Depends(require_admin)])
     def save_home(request: SaveHome) -> HomeView:
         return layout.save(request)
 
@@ -72,11 +73,11 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def read_floor(floorId: str) -> FloorView:
         return layout.floor(floorId)
 
-    @router.put("/floors/{floorId}/layout")
+    @router.put("/floors/{floorId}/layout", dependencies=[Depends(require_admin)])
     def save_floor(floorId: str, request: SaveFloor) -> FloorView:
         return layout.save_floor(floorId, request)
 
-    @router.patch("/floors/{floorId}/layout/items/{itemId}")
+    @router.patch("/floors/{floorId}/layout/items/{itemId}", dependencies=[Depends(require_admin)])
     def move_item(floorId: str, itemId: str, request: MoveItem) -> FloorView:
         return layout.move_item(floorId, itemId, request)
 
@@ -84,7 +85,7 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def export_items(floorId: str) -> ExportItems:
         return layout.export_items(floorId)
 
-    @router.post("/floors/{floorId}/items/import")
+    @router.post("/floors/{floorId}/items/import", dependencies=[Depends(require_admin)])
     def import_items(floorId: str, request: ImportItems) -> FloorView:
         return layout.import_items(floorId, request)
 
@@ -92,11 +93,11 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def list_item_types() -> ItemTypeCatalog:
         return ItemTypeCatalog(items=layout.item_types())
 
-    @router.post("/item-types", status_code=status.HTTP_201_CREATED)
+    @router.post("/item-types", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
     def create_item_type(request: CreateItemType) -> ItemType:
         return layout.create_item_type(request)
 
-    @router.put("/item-types/{typeId}")
+    @router.put("/item-types/{typeId}", dependencies=[Depends(require_admin)])
     def update_item_type(typeId: str, request: SaveItemType) -> ItemType:
         return layout.update_item_type(typeId, request)
 
@@ -104,11 +105,11 @@ def build_layout_router(layout: ManageLayout) -> APIRouter:
     def list_device_types() -> DeviceTypeCatalog:
         return DeviceTypeCatalog(items=layout.device_types())
 
-    @router.post("/device-types", status_code=status.HTTP_201_CREATED)
+    @router.post("/device-types", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
     def create_device_type(request: CreateDeviceType) -> DeviceType:
         return layout.create_device_type(request)
 
-    @router.put("/device-types/{typeId}")
+    @router.put("/device-types/{typeId}", dependencies=[Depends(require_admin)])
     def update_device_type(typeId: str, request: SaveDeviceType) -> DeviceType:
         return layout.update_device_type(typeId, request)
 

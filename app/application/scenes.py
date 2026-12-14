@@ -140,21 +140,26 @@ class ManageScenes:
             raise SceneError("SCENE_RUN_NOT_FOUND", "场景运行记录不存在", 404, runId=run_id)
         return run
 
-    def run(self, scene_id: str, request: RunScene) -> SceneRunAccepted:
+    def run(
+        self, scene_id: str, request: RunScene, *, actor_id: str = "system-demo",
+    ) -> SceneRunAccepted:
+        def replay(existing: SceneRun) -> SceneRunAccepted:
+            if existing.actor_id != actor_id or existing.context != request.context:
+                raise SceneError("REQUEST_ID_CONFLICT", "请求编号已由其他用户或不同参数使用", 409)
+            return SceneRunAccepted(run_id=existing.id, scene_id=scene_id, status=existing.status)
+
         scene = self.get(scene_id)
         existing = self._scenes.run_for_request(scene_id, request.request_id)
         if existing is not None:
-            return SceneRunAccepted(
-                run_id=existing.id, scene_id=existing.scene_id, status=existing.status,
-            )
+            return replay(existing)
         if not scene.enabled:
             raise SceneError("SCENE_DISABLED", "场景未启用，无法执行", 409, sceneId=scene_id)
 
         run, created = self._scenes.create_run(
-            scene, request.request_id, request.context, scene.actions,
+            scene, request.request_id, request.context, scene.actions, actor_id=actor_id,
         )
         if not created:
-            return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
+            return replay(run)
 
         failure = self._condition_failure(scene, run)
         if failure is not None:

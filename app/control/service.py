@@ -28,6 +28,7 @@ class DeviceRepository(Protocol):
         capability: str,
         value: object,
         source: str = "manual",
+        actor_id: str | None = None,
     ) -> tuple[CommandRecord, bool]: ...
 
     def set_command_status(
@@ -81,22 +82,23 @@ class DeviceControlService:
         request: CommandRequest,
         source: str = "manual",
         *,
+        actor_id: str | None = None,
         is_current: Callable[[], bool] | None = None,
     ) -> CommandSubmit:
         device, _ = self.validate(device_id, request.capability, request.value)
 
         existing = self._repository.command(device_id, request.request_id)
         if existing is not None:
-            self._require_same_intent(existing, request)
+            self._require_same_intent(existing, request, source, actor_id)
             return CommandSubmit(command=self._view(existing), created=False)
 
         if not device.online:
             raise DeviceError("DEVICE_OFFLINE", "设备离线，无法下发命令", 409, deviceId=device_id)
 
         record, created = self._repository.create_command(
-            device_id, request.request_id, request.capability, request.value, source,
+            device_id, request.request_id, request.capability, request.value, source, actor_id,
         )
-        self._require_same_intent(record, request)
+        self._require_same_intent(record, request, source, actor_id)
         if not created:
             return CommandSubmit(command=self._view(record), created=False)
 
@@ -187,8 +189,11 @@ class DeviceControlService:
         )
 
     @staticmethod
-    def _require_same_intent(record: CommandRecord, request: CommandRequest) -> None:
-        if record.capability != request.capability or record.value != request.value:
+    def _require_same_intent(
+        record: CommandRecord, request: CommandRequest, source: str, actor_id: str | None,
+    ) -> None:
+        if (record.actor_id != actor_id or record.source != source
+                or record.capability != request.capability or record.value != request.value):
             raise DeviceError("REQUEST_ID_CONFLICT", "同一请求标识不能携带不同意图", 409,
                               requestId=request.request_id)
 

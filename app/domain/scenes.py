@@ -87,6 +87,7 @@ class SceneRunStep(SceneModel):
 
 
 class SceneRun(SceneModel):
+    actor_id: str = Field(default="system-demo", exclude=True)
     id: str
     scene_id: str
     scene_name: str
