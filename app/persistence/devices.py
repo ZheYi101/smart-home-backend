@@ -53,22 +53,44 @@ class SQLiteDeviceRepository:
         room_id: str | None = None,
         type_id: str | None = None,
     ) -> list[DeviceSnapshot]:
+        with closing(self._database.connect()) as connection:
+            connection.execute("BEGIN")
+            snapshots = self._active(connection, self._locations(connection), type_id)
+        if floor_id is not None:
+            snapshots = [snapshot for snapshot in snapshots if snapshot.floor_id == floor_id]
+        if room_id is not None:
+            snapshots = [snapshot for snapshot in snapshots if snapshot.room_id == room_id]
+        return snapshots
+
+    @staticmethod
+    def _active(
+        connection: sqlite3.Connection,
+        locations: dict[str, tuple[str, str | None]],
+        type_id: str | None = None,
+    ) -> list[DeviceSnapshot]:
         query = DEVICE_QUERY + " WHERE d.archived_at IS NULL AND i.archived_at IS NULL"
         parameters: list[object] = []
         if type_id is not None:
             query += " AND d.device_type_id = ?"
             parameters.append(type_id)
         query += " ORDER BY i.name, d.id"
+        return [
+            _snapshot(row, locations.get(row["item_id"]))
+            for row in connection.execute(query, parameters)
+        ]
+
+    def preset_candidates(self) -> list[tuple[DeviceSnapshot, str | None]]:
+        """在同一读事务内按户型顺序关联设备与房间用途，避免改名影响预设选取。"""
         with closing(self._database.connect()) as connection:
             connection.execute("BEGIN")
             locations = self._locations(connection)
-            rows = connection.execute(query, parameters).fetchall()
-        snapshots = [_snapshot(row, locations.get(row["item_id"])) for row in rows]
-        if floor_id is not None:
-            snapshots = [snapshot for snapshot in snapshots if snapshot.floor_id == floor_id]
-        if room_id is not None:
-            snapshots = [snapshot for snapshot in snapshots if snapshot.room_id == room_id]
-        return snapshots
+            devices = self._active(connection, locations)
+            room_types = dict(connection.execute(
+                "SELECT id, room_type FROM rooms WHERE archived_at IS NULL"
+            ))
+        order = {item_id: index for index, item_id in enumerate(locations)}
+        devices.sort(key=lambda device: order.get(device.item_id, len(order)))
+        return [(device, room_types.get(device.room_id)) for device in devices]
 
     def get(self, device_id: str) -> DeviceSnapshot | None:
         with closing(self._database.connect()) as connection:
