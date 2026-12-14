@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from app.application.layout import (
     CeilingPosition,
+    ConfigSchema,
+    check_instance_properties,
     DeviceCapability,
     DeviceType,
     DeviceTypeUsage,
@@ -339,7 +341,7 @@ class SQLiteLayoutRepository:
         templates = {
             row["id"]: row
             for row in connection.execute(
-                "SELECT id, element_kind, device_type_id, default_anchor_type FROM item_types"
+                "SELECT id, element_kind, device_type_id, default_anchor_type, config_schema_json FROM item_types"
             )
         }
         active_room_ids: set[str] = set()
@@ -389,6 +391,10 @@ class SQLiteLayoutRepository:
         if template is None:
             raise LayoutError("UNKNOWN_ITEM_TYPE", "物品模板不存在",
                               elementId=element.id, typeId=element.item_type_id)
+        check_instance_properties(
+            ConfigSchema.model_validate_json(template["config_schema_json"]),
+            element.properties, element.id,
+        )
         if template["element_kind"] != element.element_kind:
             raise LayoutError("ITEM_TYPE_KIND_MISMATCH", "元素类别与模板类别不一致",
                               elementId=element.id, typeId=element.item_type_id)
@@ -535,6 +541,12 @@ class SQLiteLayoutRepository:
                 FROM item_types WHERE id = ?
             """, (item_type.id,)).fetchone()
             if existing is not None:
+                for instance in connection.execute("""
+                    SELECT id, properties_json FROM items
+                    WHERE item_type_id = ? AND archived_at IS NULL
+                """, (item_type.id,)):
+                    check_instance_properties(item_type.config_schema,
+                                              json.loads(instance["properties_json"]), instance["id"])
                 changed = (
                     existing["element_kind"] != item_type.element_kind
                     or existing["default_anchor_type"] != item_type.default_anchor_type

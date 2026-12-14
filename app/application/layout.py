@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterable
 from itertools import combinations
 import json
+import re
 from math import atan2, degrees, hypot, isfinite
 from typing import Annotated, Any, Literal, Protocol
 from uuid import uuid4
@@ -488,8 +489,39 @@ def check_config_schema(schema: ConfigSchema) -> None:
         elif prop.type == "boolean":
             if prop.default is not None and not isinstance(prop.default, bool):
                 raise LayoutError("INVALID_CONFIG_SCHEMA", "布尔默认值必须是 true 或 false", **details)
+        elif prop.type == "color" and prop.default is not None:
+            if not _valid_color(prop.default):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "颜色默认值须为六位十六进制色值", **details)
         elif prop.default is not None and not isinstance(prop.default, str):
             raise LayoutError("INVALID_CONFIG_SCHEMA", "文本默认值必须是字符串", **details)
+
+
+def _valid_color(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+
+
+def check_instance_properties(schema: ConfigSchema, values: dict, element_id: str) -> None:
+    """实例可省略属性使用模板默认值，显式设置的每个值必须符合模板。"""
+    fields = {prop.key: prop for prop in schema.properties}
+    for key, value in values.items():
+        field = fields.get(key)
+        details = {"elementId": element_id, "key": key}
+        if field is None:
+            raise LayoutError("UNKNOWN_PROPERTY", f"模板中没有属性“{key}”", **details)
+        if field.type == "number":
+            valid = (type(value) in (int, float)
+                     and (field.minimum is None or value >= field.minimum)
+                     and (field.maximum is None or value <= field.maximum))
+        elif field.type == "enum":
+            valid = value in (field.options or [])
+        elif field.type == "boolean":
+            valid = isinstance(value, bool)
+        elif field.type == "color":
+            valid = _valid_color(value)
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise LayoutError("INVALID_PROPERTY", f"“{field.label}”的类型或取值不符合模板", **details)
 
 
 def check_device_capabilities(capabilities: list[DeviceCapability]) -> None:
