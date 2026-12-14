@@ -69,7 +69,7 @@ flowchart TB
 | `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、`typeId` 筛选。空间归属由 `homes.layout_json` 推导，不读 `items` 空间列；未指定房间的窗户 `roomId` 为 `null`。设备状态包含 `deviceId, itemId, floorId, roomId, typeId, name, online, values, version, updatedAt`。 |
 | `POST /api/devices/{deviceId}/commands` · `GET /api/devices/{deviceId}/commands/{requestId}` | 请求 `{requestId, capability, value}`。新命令或处理中重传返回 202 和 `{requestId, deviceId, status, capability, value}`。同一请求已有终态时返回 200 与原结果。查询接口用于等待超时和重连后确认。 |
 | `GET /api/devices/{deviceId}/history` | 按 `from`、`to`、`limit` 返回确认历史，按时间升序，每项包含 `version, observedAt, online, values`。 |
-| `POST /api/simulation/devices/{deviceId}/online` · `POST /api/simulation/devices/{deviceId}/fault` | 本机演示用：切换模拟设备在线状态，或注入下一次执行失败和延迟，用于验证离线、失败和确认超时反馈。 |
+| `POST /api/simulation/devices/{deviceId}/online` · `GET / POST /api/simulation/devices/{deviceId}/fault` | 管理员切换模拟设备在线状态，查看或设置单次失败和命令延迟。默认延迟 150 ms。单次失败在模拟器实际执行时消耗，参数拒绝、离线或执行前超时不会消耗。 |
 | `GET /api/scenes` | 查看回家、离家、睡眠预设及自定义场景。 |
 | `POST /api/scenes` · `PUT /api/scenes/{sceneId}` | 创建和配置场景，请求包含 `{name, enabled, conditions, actions}`。创建返回 201，类型为 `custom`。名称去除首尾空白后为 1～80 字符。更新省略 `name` 时沿用原名，类型固定。允许保存空动作列表，执行时记录跳过原因。新配置应用于新运行。 |
 | `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` · `GET /api/scenes/{sceneId}/runs` | 提交 `{requestId}`。需确认家中无人时可带 `{context: {confirmedEmpty: true}}`。返回 202 和 `{runId, sceneId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据，列表返回最近运行。 |
@@ -122,6 +122,7 @@ WebSocket 路径为 `/ws/state`。消息信封 `{type, data, at}`，时间为 UT
 | `device.state` | 设备确认快照，含 `deviceId, online, values, version, updatedAt`。 | 对每个设备应用更新版本。2D、3D、设备列表和控制面板一起更新。 |
 | `device.command` | `requestId, deviceId, status, reason?`。状态为 `pending/running/succeeded/failed/timed_out`。 | 只更新命令进度。确认值通过快照消息更新。 |
 | `scene.run` | `runId, sceneId, status, version, steps`，步骤包含序号、状态和说明。 | 按快照版本更新运行进度。结果保留跳过、部分失败和温控计算依据。 |
+| `simulation.changed` | `deviceId` 指定模拟设置发生变化的设备。 | 管理员打开演示面板后按编号回读，重新设置和一次故障触发都会通知。 |
 | `workspace.changed` | `scope` 取 `layout`、`catalog` 或 `scenes`。 | 按范围重查布局、目录、设备与场景摘要，保留未提交草稿。 |
 | `env.updated` | 房间环境读数和 `observedAt`。 | 界面按采样时间更新环境值和新鲜度。 |
 | `temperature.session` | 温控会话 ID、设备、房间、目标温度、计算依据、最近决策和 `status`（`active` 或 `ended`）。 | 更新活动会话列表和滞回说明；`ended` 时移除会话。 |

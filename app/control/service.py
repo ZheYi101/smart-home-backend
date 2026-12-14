@@ -146,6 +146,7 @@ class DeviceControlService:
             except DeviceOfflineError:
                 self._fail(device.device_id, record.request_id, "failed", "设备离线")
             except DeviceFailureError as error:
+                self._events.publish("simulation.changed", {"deviceId": device.device_id})
                 self._fail(device.device_id, record.request_id, "failed", str(error))
             except Exception as error:  # noqa: BLE001 - command failures must be recorded
                 self._fail(device.device_id, record.request_id, "failed", f"执行失败：{error}")

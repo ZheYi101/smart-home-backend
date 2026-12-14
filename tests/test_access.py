@@ -78,6 +78,8 @@ class AccessTest(unittest.TestCase):
         self.api(403, "item-types", {}, member)
         self.api(403, "scenes", {}, member)
         self.api(403, "simulation/environment", {}, member)
+        self.api(403, "simulation/devices/test/fault", cookie=member)
+        self.api(403, "simulation/devices/test/fault", {}, member)
         self.api(403, "home", {}, owner, origin="https://other.invalid")
         self.api(201, "home", {}, owner)
         self.api(200, "home", cookie=member)
@@ -94,7 +96,7 @@ class AccessTest(unittest.TestCase):
         self.api(204, "auth/logout", {}, member)
         self.api(401, "home", cookie=member)
 
-    def test_simulation_opt_in_and_lighting_rules(self):
+    def _setup_lamp(self):
         _, owner = self.api(201, "auth/setup", self.admin)
         home, _ = self.api(201, "home", {}, owner)
         floor = home["floors"][0]
@@ -108,6 +110,34 @@ class AccessTest(unittest.TestCase):
                        "position": {"xCm": 150, "yCm": 150, "zCm": 70}}],
         }
         self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
+        return owner
+
+    def test_one_shot_failure_is_consumed_only_by_an_executed_command(self):
+        owner = self._setup_lamp()
+        lamp = self.api(200, "devices", cookie=owner)[0]["items"][0]
+        device_id = lamp["deviceId"]
+        endpoint = f"simulation/devices/{device_id}/fault"
+        self.assertEqual(self.api(200, endpoint, cookie=owner)[0]["delayMs"], 150)
+        self.api(404, "simulation/devices/missing/fault", cookie=owner)
+        self.api(200, endpoint, {"failNext": True, "delayMs": 20}, owner)
+        command = f"devices/{device_id}/commands"
+        data = {"requestId": "rejected", "capability": "power", "value": "not-a-boolean"}
+        self.api(422, command, data, owner)
+        self.assertTrue(self.api(200, endpoint, cookie=owner)[0]["failNext"])
+        for index, status in enumerate(("failed", "succeeded")):
+            key = f"fault-{index}"
+            self.api(202, command, dict(data, requestId=key, value=True), owner)
+            for _ in range(100):
+                current = self.api(200, f"{command}/{key}", cookie=owner)[0]
+                if current["status"] not in ("pending", "running"):
+                    break
+                time.sleep(.02)
+            self.assertEqual(current["status"], status)
+            self.assertEqual(self.api(200, endpoint, cookie=owner)[0],
+                             {"deviceId": device_id, "failNext": False, "delayMs": 20})
+
+    def test_simulation_opt_in_and_lighting_rules(self):
+        owner = self._setup_lamp()
         sample = {"roomId": "r", "indoorTemperature": 26, "outdoorTemperature": 29,
                   "humidityPercent": 50, "illuminanceLux": 80, "occupied": True}
 

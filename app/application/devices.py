@@ -79,9 +79,15 @@ class ManageDevices:
         self._events.publish("device.state", snapshot.model_dump(by_alias=True))
         return snapshot
 
+    def fault(self, device_id: str) -> dict:
+        self.snapshot(device_id)
+        fail_next, delay_ms = self._adapter.fault(device_id)
+        return {"deviceId": device_id, "failNext": fail_next, "delayMs": delay_ms}
+
     def set_fault(self, device_id: str, fail_next: bool, delay_ms: int) -> dict:
         self.snapshot(device_id)
         self._adapter.set_fault(device_id, fail_next, delay_ms)
+        self._events.publish("simulation.changed", {"deviceId": device_id})
         return {"deviceId": device_id, "failNext": fail_next, "delayMs": delay_ms}
 
     @staticmethod

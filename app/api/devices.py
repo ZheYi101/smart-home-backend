@@ -65,8 +65,12 @@ def build_device_router(devices: ManageDevices) -> APIRouter:
     def set_device_online(deviceId: str, request: OnlineRequest) -> DeviceSnapshot:
         return devices.set_online(deviceId, request.online)
 
+    @router.get("/simulation/devices/{deviceId}/fault", dependencies=[Depends(require_admin)])
+    async def get_device_fault(deviceId: str) -> dict:
+        return devices.fault(deviceId)
+
     @router.post("/simulation/devices/{deviceId}/fault", dependencies=[Depends(require_admin)])
-    def set_device_fault(deviceId: str, request: FaultRequest) -> dict:
+    async def set_device_fault(deviceId: str, request: FaultRequest) -> dict:
         return devices.set_fault(deviceId, request.fail_next, request.delay_ms)
 
     return router
