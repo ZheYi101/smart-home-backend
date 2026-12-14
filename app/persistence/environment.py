@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from app.domain.devices import utc_now
 from app.domain.environment import EnvironmentSample, TemperatureSession
+from app.persistence.layout import SQLiteLayoutRepository
 from app.persistence.sqlite import SQLiteDatabase
 
 SAMPLE_QUERY = """
@@ -92,9 +93,16 @@ class SQLiteEnvironmentRepository:
         mode: str,
         target_c: float,
         calculation: dict[str, object],
-    ) -> TemperatureSession:
+    ) -> TemperatureSession | None:
         session_id = uuid4().hex
         with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            device = connection.execute(
+                "SELECT item_id FROM devices WHERE id = ? AND archived_at IS NULL", (device_id,),
+            ).fetchone()
+            locations = SQLiteLayoutRepository(self._database).item_locations(connection)
+            if device is None or locations.get(device["item_id"], (None, None))[1] != room_id:
+                return None
             connection.execute("""
                 INSERT INTO temperature_sessions
                     (id, device_id, run_id, room_id, mode, target_c, calculation_json, started_at)

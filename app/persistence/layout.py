@@ -320,10 +320,31 @@ class SQLiteLayoutRepository:
             previous = self._read(connection)
             updated = change(previous)
             self._save(connection, previous, updated)
+            self._end_moved_sessions(connection)
             saved = self._read(connection)
             if saved is None:
                 raise RuntimeError("布局保存后未找到房屋")
             return saved
+
+    def _end_moved_sessions(self, connection: Connection) -> None:
+        # 同一次事务收尾，读者不会看到“新房间 + 旧会话”。
+        active = connection.execute("""
+            SELECT t.id, t.room_id, d.item_id
+            FROM temperature_sessions t JOIN devices d ON t.device_id = d.id
+            WHERE t.ended_at IS NULL
+        """).fetchall()
+        if not active:
+            return
+        locations = self.item_locations(connection)
+        for row in active:
+            location = locations.get(row["item_id"])
+            if location is None or location[1] != row["room_id"]:
+                connection.execute("""
+                    UPDATE temperature_sessions
+                    SET ended_at = ?, calculation_json = json_set(calculation_json, '$.endReason', ?)
+                    WHERE id = ? AND ended_at IS NULL
+                """, (datetime.now(UTC).isoformat(timespec="milliseconds"),
+                      "设备已移动或移除，原房间自动温控结束", row["id"]))
 
     def _save(
         self,

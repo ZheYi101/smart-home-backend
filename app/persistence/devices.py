@@ -174,6 +174,7 @@ class SQLiteDeviceRepository:
         device_id: str,
         values: dict[str, object],
         command_request_id: str | None = None,
+        expected_room_id: str | None = None,
     ) -> DeviceSnapshot:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -183,6 +184,10 @@ class SQLiteDeviceRepository:
             """, (device_id,)).fetchone()
             if row is None:
                 raise RuntimeError("设备不存在")
+            if expected_room_id is not None:
+                current = self._get_with(connection, device_id)
+                if current is None or current.room_id != expected_room_id:
+                    raise RuntimeError("设备所属房间已经改变，取消旧温控命令")
             state = json.loads(row["state_json"])
             state.update(values)
             version = row["version"] + 1

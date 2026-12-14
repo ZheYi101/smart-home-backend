@@ -35,7 +35,8 @@ class DeviceRepository(Protocol):
     ) -> None: ...
 
     def apply_state(
-        self, device_id: str, values: dict[str, object], command_request_id: str | None = None
+        self, device_id: str, values: dict[str, object], command_request_id: str | None = None,
+        expected_room_id: str | None = None,
     ) -> DeviceSnapshot: ...
 
 
@@ -133,6 +134,7 @@ class DeviceControlService:
                     return
                 snapshot = self._repository.apply_state(
                     device.device_id, values, command_request_id=record.request_id,
+                    expected_room_id=device.room_id if is_current is not None else None,
                 )
                 self._repository.set_command_status(device.device_id, record.request_id, "succeeded")
                 self._events.publish("device.state", snapshot.model_dump(by_alias=True))
