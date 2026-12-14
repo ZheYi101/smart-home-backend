@@ -12,6 +12,9 @@ class EnvironmentModel(BaseModel):
 
 
 class EnvironmentSample(EnvironmentModel):
+    sample_id: int | None = None
+    illuminance_lux: float | None = None
+    occupied: bool | None = None
     room_id: str
     observed_at: str
     indoor_temperature: float | None = None
@@ -22,6 +25,10 @@ class EnvironmentSample(EnvironmentModel):
 
 
 class EnvironmentReading(EnvironmentModel):
+    sample_id: int | None = None
+    illuminance_lux: float | None = None
+    occupied: bool | None = None
+    decisions: list[str] = Field(default_factory=list)
     room_id: str
     room_name: str
     indoor_temperature: float | None = None
@@ -39,6 +46,9 @@ class EnvironmentList(EnvironmentModel):
 
 
 class InjectEnvironment(EnvironmentModel):
+    illuminance_lux: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    occupied: bool | None = Field(default=None, strict=True)
+    adaptive: bool = Field(default=False, strict=True)
     room_id: str
     indoor_temperature: float = Field(ge=-20, le=60)
     outdoor_temperature: float = Field(ge=-40, le=60)

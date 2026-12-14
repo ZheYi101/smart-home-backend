@@ -94,6 +94,39 @@ class AccessTest(unittest.TestCase):
         self.api(204, "auth/logout", {}, member)
         self.api(401, "home", cookie=member)
 
+    def test_simulation_opt_in_and_lighting_rules(self):
+        _, owner = self.api(201, "auth/setup", self.admin)
+        home, _ = self.api(201, "home", {}, owner)
+        floor = home["floors"][0]
+        layout = {
+            "revision": floor["revision"], "homeRevision": home["revision"],
+            "rooms": [{"id": "r", "name": "主卧", "vertices": floor["boundary"],
+                       "floorOffsetCm": 0, "ceilingHeightCm": 280}],
+            "items": [{"id": "l", "itemTypeId": "builtin.lamp", "name": "灯",
+                       "anchorType": "floor", "roomId": "r",
+                       "dimensions": {"widthCm": 30, "depthCm": 30, "heightCm": 140},
+                       "position": {"xCm": 150, "yCm": 150, "zCm": 70}}],
+        }
+        self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
+        sample = {"roomId": "r", "indoorTemperature": 26, "outdoorTemperature": 29,
+                  "humidityPercent": 50, "illuminanceLux": 80, "occupied": True}
+
+        def power():
+            return self.api(200, "devices", cookie=owner)[0]["items"][0]["values"]["power"]
+
+        self.api(422, "simulation/environment", dict(sample, illuminanceLux=-2), owner)
+        self.api(201, "simulation/environment", sample, owner)
+        self.assertFalse(power())
+        result, _ = self.api(201, "simulation/environment", dict(sample, adaptive=True), owner)
+        self.assertTrue(power())
+        self.assertIn("开灯", result["decisions"][0])
+        self.api(201, "simulation/environment", dict(sample, adaptive=True, occupied=False), owner)
+        self.assertFalse(power())
+        latest = self.api(200, "env/latest", cookie=owner)[0]["items"][0]
+        self.assertEqual(latest["illuminanceLux"], 80)
+        self.assertFalse(latest["occupied"])
+        self.assertIn("房间无人", latest["decisions"][0])
+
     def test_socket_follows_session_and_workspace_events(self):
         _, owner = self.api(201, "auth/setup", self.admin)
         with self.assertRaises(InvalidStatus):

@@ -10,7 +10,8 @@ from app.persistence.layout import SQLiteLayoutRepository
 from app.persistence.sqlite import SQLiteDatabase
 
 SAMPLE_QUERY = """
-    SELECT room_id, observed_at, indoor_c, outdoor_c, humidity_percent, source, season
+    SELECT id, room_id, observed_at, indoor_c, outdoor_c, humidity_percent,
+           illuminance_lux, occupied, source, season
     FROM environment_samples
 """
 
@@ -64,18 +65,25 @@ class SQLiteEnvironmentRepository:
         humidity_percent: float,
         season: str | None,
         source: str,
+        *,
+        illuminance_lux: float | None = None,
+        occupied: bool | None = None,
     ) -> EnvironmentSample:
         observed_at = utc_now()
         with closing(self._database.connect()) as connection, connection:
-            connection.execute("""
+            inserted = connection.execute("""
                 INSERT INTO environment_samples
-                    (room_id, observed_at, indoor_c, outdoor_c, humidity_percent, source, season)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (room_id, observed_at, indoor_c, outdoor_c, humidity_percent, source, season,
+                     illuminance_lux, occupied)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 room_id, observed_at, indoor_temperature, outdoor_temperature,
-                humidity_percent, source, season,
+                humidity_percent, source, season, illuminance_lux, occupied,
             ))
         return EnvironmentSample(
+            sample_id=inserted.lastrowid,
+            illuminance_lux=illuminance_lux,
+            occupied=occupied,
             room_id=room_id,
             observed_at=observed_at,
             indoor_temperature=indoor_temperature,
@@ -170,6 +178,9 @@ class SQLiteEnvironmentRepository:
 
 def _sample(row) -> EnvironmentSample:
     return EnvironmentSample(
+        sample_id=row["id"],
+        illuminance_lux=row["illuminance_lux"],
+        occupied=row["occupied"],
         room_id=row["room_id"],
         observed_at=row["observed_at"],
         indoor_temperature=row["indoor_c"],

@@ -1,5 +1,7 @@
+from collections import OrderedDict
 from datetime import UTC, datetime
 
+from app.application.adaptive import AdaptiveScene
 from app.application.temperature import TemperatureService
 from app.control.events import EventBus
 from app.domain.environment import (
@@ -20,10 +22,13 @@ class ManageEnvironment:
         environment: SQLiteEnvironmentRepository,
         temperature: TemperatureService,
         events: EventBus,
+        adaptive: AdaptiveScene,
     ) -> None:
         self._environment = environment
         self._temperature = temperature
         self._events = events
+        self._adaptive = adaptive
+        self._decisions: OrderedDict[int, list[str]] = OrderedDict()
 
     def latest(self) -> list[EnvironmentReading]:
         return [
@@ -31,7 +36,9 @@ class ManageEnvironment:
             for room_id, room_name, sample in self._environment.latest_environment()
         ]
 
-    def inject(self, request: InjectEnvironment) -> EnvironmentReading:
+    async def inject(
+        self, request: InjectEnvironment, actor_id: str | None = None,
+    ) -> EnvironmentReading:
         if not self._environment.room_exists(request.room_id):
             raise SceneError("ROOM_NOT_FOUND", "房间不存在", 404, roomId=request.room_id)
         sample = self._environment.add_sample(
@@ -41,15 +48,25 @@ class ManageEnvironment:
             request.humidity_percent,
             request.season,
             "simulation",
+            illuminance_lux=request.illuminance_lux,
+            occupied=request.occupied,
         )
         room_name = dict(self._environment.rooms()).get(request.room_id, request.room_id)
-        reading = self._reading(request.room_id, room_name, sample)
-        self._events.publish("env.updated", reading.model_dump(by_alias=True))
         self._temperature.schedule_recheck(request.room_id)
+        if request.adaptive and sample.sample_id is not None:
+            decisions = await self._adaptive.run(sample, actor_id)
+            self._decisions[sample.sample_id] = decisions
+            while len(self._decisions) > 256:
+                self._decisions.popitem(last=False)
+        reading = self._reading(request.room_id, room_name, sample)
+        latest = self._environment.latest_for_room(request.room_id)
+        if latest and latest.sample_id == sample.sample_id:
+            self._events.publish("env.updated", reading.model_dump(by_alias=True))
         return reading
 
-    @staticmethod
-    def _reading(room_id: str, room_name: str, sample: EnvironmentSample | None) -> EnvironmentReading:
+    def _reading(
+        self, room_id: str, room_name: str, sample: EnvironmentSample | None,
+    ) -> EnvironmentReading:
         now = datetime.now(UTC)
         if sample is None:
             return EnvironmentReading(room_id=room_id, room_name=room_name)
@@ -58,6 +75,10 @@ class ManageEnvironment:
         return EnvironmentReading(
             room_id=room_id,
             room_name=room_name,
+            sample_id=sample.sample_id,
+            illuminance_lux=sample.illuminance_lux,
+            occupied=sample.occupied,
+            decisions=self._decisions.get(sample.sample_id or 0, []),
             indoor_temperature=sample.indoor_temperature,
             outdoor_temperature=sample.outdoor_temperature,
             humidity_percent=sample.humidity_percent,

@@ -130,6 +130,18 @@ class SQLiteDeviceRepository:
             reason=row["reason"],
         )
 
+    def manual_override(self, device_id: str, seconds: int) -> bool:
+        """待确认或最近成功的手动操作优先于环境联动，重启后仍生效。"""
+        with closing(self._database.connect()) as connection:
+            row = connection.execute("""
+                SELECT 1 FROM device_commands
+                WHERE device_id = ? AND source = 'manual'
+                  AND (status IN ('pending', 'running')
+                       OR (status = 'succeeded' AND unixepoch(finished_at) >= unixepoch() - ?))
+                LIMIT 1
+            """, (device_id, seconds)).fetchone()
+            return row is not None
+
     def create_command(
         self,
         device_id: str,
@@ -190,7 +202,7 @@ class SQLiteDeviceRepository:
             if expected_room_id is not None:
                 current = self._get_with(connection, device_id)
                 if current is None or current.room_id != expected_room_id:
-                    raise RuntimeError("设备所属房间已经改变，取消旧温控命令")
+                    raise RuntimeError("设备所属房间已经改变，取消原房间的自动命令")
             state = json.loads(row["state_json"])
             state.update(values)
             version = row["version"] + 1

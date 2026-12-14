@@ -16,6 +16,7 @@ from app.api.health import build_health_router
 from app.api.layout import build_layout_router, invalid_request, layout_error
 from app.api.scenes import build_scene_router, scene_error
 from app.api.state import build_state_router
+from app.application.adaptive import AdaptiveScene
 from app.application.devices import ManageDevices
 from app.application.environment import ManageEnvironment
 from app.application.health import GetSystemHealth
@@ -54,7 +55,8 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         device_repository, control, adapter, events, temperature.end_for_manual,
     )
     scenes = ManageScenes(scene_repository, device_repository, control, temperature, events)
-    environment = ManageEnvironment(environment_repository, temperature, events)
+    adaptive = AdaptiveScene(environment_repository, device_repository, control)
+    environment = ManageEnvironment(environment_repository, temperature, events, adaptive)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

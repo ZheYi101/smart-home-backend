@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from app.application.adaptive import AdaptiveScene
 from app.application.devices import ManageDevices
 from app.application.layout import (
     CreateHome,
@@ -195,6 +196,42 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
             revision=floor.revision, home_revision=layouts.read().revision,
             rooms=[first, second], walls=floor.walls, items=[ac],
         ))
+
+    def _humid_sample(self):
+        return self.environment.add_sample(
+            "room-test", 28, 33, 80, "summer", "simulation", illuminance_lux=60, occupied=True,
+        )
+
+    async def test_adaptive_dry_mode_and_manual_priority(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("除湿", result[0])
+        state = self.devices.get(self.device_id).values
+        self.assertEqual((state["mode"], state["power"]), ("dry", True))
+        await self._manual_off("override")
+        await self._wait_manual_success("override")
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("手动操作优先", result[0])
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+
+    async def test_adaptive_cannot_replace_active_temperature_strategy(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        await self._start_cooling(30)
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("温控会话优先", result[0])
+        self.assertEqual(self.devices.get(self.device_id).values["mode"], "cool")
+
+    async def test_adaptive_stops_on_new_sample_during_ack(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        entered, release = self._pause_device_command("mode", "dry")
+        task = asyncio.create_task(scene.run(self._humid_sample(), None))
+        await asyncio.wait_for(entered.wait(), 3)
+        self.environment.add_sample("room-test", 28, 33, 50, "summer", "simulation", occupied=False)
+        release.set()
+        result = await task
+        self.assertIn("更新的读数", result[0])
+        self.assertNotEqual(self.devices.get(self.device_id).values["mode"], "dry")
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
 
     async def test_move_ends_old_session_and_preserves_binding(self):
         await self._start_cooling(30)
