@@ -92,6 +92,8 @@ class DeviceControlService:
             self._require_same_intent(existing, request, source, actor_id)
             return CommandSubmit(command=self._view(existing), created=False)
 
+        self._check_lock_state(device, request.capability, request.value)
+
         if not device.online:
             raise DeviceError("DEVICE_OFFLINE", "设备离线，无法下发命令", 409, deviceId=device_id)
 
@@ -188,6 +190,19 @@ class DeviceControlService:
             value=record.value,
             reason=record.reason,
         )
+
+    def _check_lock_state(self, device: DeviceSnapshot, capability_key: str, value: object) -> None:
+        values = device.values or {}
+        locked = bool(values.get("locked"))
+        opening = values.get("opening")
+        opened = (isinstance(opening, (int, float)) and opening > 0) or values.get("open") is True
+        if locked and ((capability_key == "opening" and isinstance(value, (int, float)) and value > 0)
+                       or (capability_key == "open" and value is True)):
+            raise DeviceError("DEVICE_LOCKED", "设备已锁定，请先解锁", 409,
+                              deviceId=device.device_id)
+        if capability_key == "locked" and value is True and opened:
+            raise DeviceError("DEVICE_MUST_BE_CLOSED", "请先关闭后再上锁", 409,
+                              deviceId=device.device_id)
 
     @staticmethod
     def _require_same_intent(

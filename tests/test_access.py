@@ -119,6 +119,49 @@ class AccessTest(unittest.TestCase):
         self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
         return owner
 
+    def _setup_window(self):
+        _, owner = self.api(201, "auth/setup", self.admin)
+        home, _ = self.api(201, "home", {}, owner)
+        floor = home["floors"][0]
+        layout = {
+            "revision": floor["revision"], "homeRevision": home["revision"],
+            "rooms": [{"id": "r", "name": "主卧", "vertices": floor["boundary"],
+                       "floorOffsetCm": 0, "ceilingHeightCm": 280}],
+            "walls": [{"id": "w", "start": {"xCm": 0, "yCm": 600},
+                       "end": {"xCm": 800, "yCm": 600}, "thicknessCm": 12, "heightCm": 280}],
+            "windows": [{"id": "win", "itemTypeId": "builtin.window", "name": "窗",
+                         "wallId": "w", "roomId": "r", "offsetCm": 200, "widthCm": 100,
+                         "bottomCm": 90, "heightCm": 120}],
+        }
+        self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
+        device_id = self.api(200, "devices", cookie=owner)[0]["items"][0]["deviceId"]
+        return owner, device_id
+
+    def test_window_lock_requires_closed_and_unlocked(self):
+        owner, device_id = self._setup_window()
+        endpoint = f"devices/{device_id}/commands"
+
+        def command(capability, value, status=202):
+            key = f"{capability}-{time.time_ns()}"
+            body, _ = self.api(status, endpoint,
+                               {"requestId": key, "capability": capability, "value": value}, owner)
+            if status != 202:
+                return body
+            for _ in range(100):
+                current = self.api(200, f"{endpoint}/{key}", cookie=owner)[0]
+                if current["status"] not in ("pending", "running"):
+                    self.assertEqual(current["status"], "succeeded", current)
+                    return current
+                time.sleep(.02)
+            self.fail("命令未在预期时间内完成")
+
+        command("opening", 0)
+        command("locked", True)
+        self.assertEqual(command("opening", 50, 409)["code"], "DEVICE_LOCKED")
+        command("locked", False)
+        command("opening", 50)
+        self.assertEqual(command("locked", True, 409)["code"], "DEVICE_MUST_BE_CLOSED")
+
     def test_overlapping_local_ids_do_not_share_state_events_or_history(self):
         first = self._setup_lamp()
         device_id = self.api(200, "devices", cookie=first)[0]["items"][0]["deviceId"]
