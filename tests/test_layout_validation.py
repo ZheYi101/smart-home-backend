@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from app.application.layout import (
-    CreateHome, Dimensions, Doorway, FloorPosition, ImportItems, Item, LayoutError,
+    CreateHome, Dimensions, DoorSwing, Doorway, FloorPosition, ImportItems, Item, LayoutError,
     ManageLayout, Point, Room, SaveFloor, Wall, WallPosition, Window,
 )
 from app.persistence.layout import SQLiteLayoutRepository
@@ -180,3 +180,20 @@ class LayoutValidationTest(unittest.TestCase):
         saved = self.save(self.first.id, [self.left, self.right], doorways=[door], windows=[window])
         self.assertIsNotNone(saved.doorways[0].device_id)
         self.assertIsNone(saved.windows[0].room_id)
+
+    def test_door_swing_is_saved_with_the_layout(self):
+        door = Doorway(
+            id="door", name="门洞", item_type_id="builtin.doorway", wall_id="w",
+            room_ids=["left", "right"], offset_cm=300, width_cm=90, bottom_cm=0, height_cm=210,
+            swing=DoorSwing(room_id="right", hinge="end"),
+        )
+        saved = self.save(self.first.id, [self.left, self.right], doorways=[door])
+        self.assertEqual(saved.doorways[0].swing, DoorSwing(room_id="right", hinge="end"))
+        # 重新读取会经过快照 JSON，开向和铰链端都不能丢。
+        self.assertEqual(self.layouts.floor(self.first.id).doorways[0].swing,
+                         DoorSwing(room_id="right", hinge="end"))
+
+        with self.assertRaises(LayoutError) as failed:
+            self.save(self.first.id, [self.left, self.right], doorways=[
+                door.model_copy(update={"swing": DoorSwing(room_id="missing")})])
+        self.assertEqual(failed.exception.code, "INVALID_DOOR_SWING")

@@ -110,6 +110,13 @@ class Item(LayoutModel):
         return value
 
 
+class DoorSwing(LayoutModel):
+    """门扇开启方向：开向哪个房间，以及铰链在哪一侧门框。"""
+
+    room_id: Identifier | None = None
+    hinge: Literal["start", "end"] = "start"
+
+
 class Doorway(LayoutModel):
     id: Identifier
     element_kind: Literal["doorway"] = "doorway"
@@ -122,6 +129,7 @@ class Doorway(LayoutModel):
     width_cm: PositiveCm
     bottom_cm: NonNegativeCm = 0
     height_cm: PositiveCm
+    swing: DoorSwing | None = None
     device_id: Identifier | None = None
 
     @field_validator("properties")
@@ -178,6 +186,7 @@ class SnapshotDoorway(LayoutModel):
     width_cm: PositiveCm
     bottom_cm: NonNegativeCm = 0
     height_cm: PositiveCm
+    swing: DoorSwing | None = None
 
 
 class SnapshotWindow(LayoutModel):
@@ -774,6 +783,10 @@ def _check_doorway(
     if doorway.room_ids[0] == doorway.room_ids[1] or not any(-side in sides[1] for side in sides[0]):
         raise LayoutError("ROOM_NOT_ADJACENT", "门洞全宽须与墙体两侧不同的房间相邻",
                           elementId=doorway.id, roomIds=doorway.room_ids)
+    if (doorway.swing is not None and doorway.swing.room_id is not None
+            and doorway.swing.room_id not in doorway.room_ids):
+        raise LayoutError("INVALID_DOOR_SWING", "门扇开启方向必须是门洞两侧的房间之一",
+                          elementId=doorway.id, roomId=doorway.swing.room_id)
 
 
 def _check_window(

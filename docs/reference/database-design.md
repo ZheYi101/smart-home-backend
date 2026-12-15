@@ -104,7 +104,8 @@
         }],
         "doorways": [{
             "id": "doorway1", "wall_id": "wall-current-1", "room_ids": ["room1", "room2"],
-            "offset_cm": 500, "width_cm": 90, "bottom_cm": 0, "height_cm": 210
+            "offset_cm": 500, "width_cm": 90, "bottom_cm": 0, "height_cm": 210,
+            "swing": {"room_id": "room2", "hinge": "start"}
         }],
         "windows": [{
             "id": "window1", "wall_id": "wall-current-1", "room_id": "room1",
@@ -142,6 +143,7 @@
 - 吊顶 item 的 `position` 为 `{x_cm, y_cm, offset_from_ceiling_cm}`，后者是中心到天花板的竖直距离，向下为正；顶部贴天花板时等于 `height_cm / 2`。
 - 墙挂物品的顶部相对楼层的高度为 `floor_offset_cm + z_cm + height_cm / 2`，不得超过所属墙体的高度。
 - 门洞记录两侧不同的稳定 `room_ids`。门洞在墙体两侧的全宽线段须分别落在两间房内。窗户的 `room_id` 可选，提供时检查同一侧全宽相邻，省略时不建立房间归属。
+- 门洞可选的 `swing` 记录门扇开启方向：`room_id` 是开向的房间，须为 `room_ids` 之一，省略时按 `room_ids[1]` 绘制；`hinge` 为 `start` 或 `end`，表示铰链在门洞沿墙 `start → end` 的哪一端。它只参与平面图的开启弧线表达，不影响几何校验。
 
 ### 保存与一致性
 
