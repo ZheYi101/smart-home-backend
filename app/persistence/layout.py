@@ -107,6 +107,10 @@ def encode_layout(home: HomeLayout) -> str:
                         "width_cm": doorway.width_cm,
                         "bottom_cm": doorway.bottom_cm,
                         "height_cm": doorway.height_cm,
+                        "swing": None if doorway.swing is None else {
+                            "room_id": doorway.swing.room_id,
+                            "hinge": doorway.swing.hinge,
+                        },
                     }
                     for doorway in floor.doorways
                 ],
@@ -291,6 +295,7 @@ class SQLiteLayoutRepository:
             width_cm=doorway.width_cm,
             bottom_cm=doorway.bottom_cm,
             height_cm=doorway.height_cm,
+            swing=doorway.swing,
             device_id=device_meta.get(doorway.id),
         )
 

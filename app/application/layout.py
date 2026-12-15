@@ -110,6 +110,13 @@ class Item(LayoutModel):
         return value
 
 
+class DoorSwing(LayoutModel):
+    """门扇开启方向：开向哪个房间，以及铰链在哪一侧门框。"""
+
+    room_id: Identifier | None = None
+    hinge: Literal["start", "end"] = "start"
+
+
 class Doorway(LayoutModel):
     id: Identifier
     element_kind: Literal["doorway"] = "doorway"
@@ -122,6 +129,7 @@ class Doorway(LayoutModel):
     width_cm: PositiveCm
     bottom_cm: NonNegativeCm = 0
     height_cm: PositiveCm
+    swing: DoorSwing | None = None
     device_id: Identifier | None = None
 
     @field_validator("properties")
@@ -178,6 +186,7 @@ class SnapshotDoorway(LayoutModel):
     width_cm: PositiveCm
     bottom_cm: NonNegativeCm = 0
     height_cm: PositiveCm
+    swing: DoorSwing | None = None
 
 
 class SnapshotWindow(LayoutModel):
@@ -774,6 +783,10 @@ def _check_doorway(
     if doorway.room_ids[0] == doorway.room_ids[1] or not any(-side in sides[1] for side in sides[0]):
         raise LayoutError("ROOM_NOT_ADJACENT", "门洞全宽须与墙体两侧不同的房间相邻",
                           elementId=doorway.id, roomIds=doorway.room_ids)
+    if (doorway.swing is not None and doorway.swing.room_id is not None
+            and doorway.swing.room_id not in doorway.room_ids):
+        raise LayoutError("INVALID_DOOR_SWING", "门扇开启方向必须是门洞两侧的房间之一",
+                          elementId=doorway.id, roomId=doorway.swing.room_id)
 
 
 def _check_window(
@@ -818,7 +831,79 @@ def _check_opening_overlap(openings: list[Doorway | Window]) -> None:
                               wallId=left[0], elementIds=[left[5], right[5]])
 
 
-def _check_floor(floor: FloorLayout, boundary: Polygon, height: float) -> None:
+DOORWAY_CLEARANCE_CM = 60.0
+
+
+def _unchanged_item(item: Item, previous: FloorLayout | None) -> bool:
+    """旧布局里已经存在且位置未变的元素，允许保持原样，避免升级后无法保存。"""
+    if previous is None:
+        return False
+    old = next((candidate for candidate in previous.items if candidate.id == item.id), None)
+    return (old is not None
+            and old.anchor_type == item.anchor_type
+            and old.wall_id == item.wall_id
+            and old.position == item.position
+            and old.dimensions == item.dimensions)
+
+
+def _check_item_relations(
+    floor: FloorLayout,
+    item_types: dict[str, ItemType],
+    walls: dict[str, Wall],
+    previous: FloorLayout | None,
+) -> None:
+    """检查窗帘与窗户、门口通行区等跨元素规则。"""
+    for item in floor.items:
+        category = item_types[item.item_type_id].category if item.item_type_id in item_types else None
+        if category != "curtain" and item.item_type_id != "builtin.curtain":
+            continue
+        if item.anchor_type != "wall" or item.wall_id is None:
+            continue
+        if _unchanged_item(item, previous):
+            continue
+        left = item.position.offset_cm - item.dimensions.width_cm / 2
+        right = item.position.offset_cm + item.dimensions.width_cm / 2
+        covered = any(
+            window.wall_id == item.wall_id
+            and min(right, window.offset_cm + window.width_cm / 2)
+            - max(left, window.offset_cm - window.width_cm / 2) > EPSILON
+            for window in floor.windows
+        )
+        if not covered:
+            raise LayoutError("ITEM_REQUIRES_WINDOW", "窗帘需要安装在窗户所在的墙段",
+                              itemId=item.id, wallId=item.wall_id)
+
+    for doorway in floor.doorways:
+        wall = walls.get(doorway.wall_id)
+        if wall is None:
+            continue
+        dx, dy, length = _wall_frame(wall)
+        ux, uy = dx / length, dy / length
+        nx, ny = -uy, ux
+        center_x, center_y = _point_on_wall(wall, doorway.offset_cm)
+        half = doorway.width_cm / 2
+        depth = wall.thickness_cm / 2 + DOORWAY_CLEARANCE_CM
+        clearance = Polygon([
+            (center_x - ux * half - nx * depth, center_y - uy * half - ny * depth),
+            (center_x + ux * half - nx * depth, center_y + uy * half - ny * depth),
+            (center_x + ux * half + nx * depth, center_y + uy * half + ny * depth),
+            (center_x - ux * half + nx * depth, center_y - uy * half + ny * depth),
+        ])
+        for item in floor.items:
+            if item.anchor_type != "floor" or not isinstance(item.position, FloorPosition):
+                continue
+            if _unchanged_item(item, previous):
+                continue
+            footprint = _item_footprint(item.position.x_cm, item.position.y_cm,
+                                        item.dimensions, item.rotation_deg)
+            if footprint.intersection(clearance).area > 1.0:
+                raise LayoutError("ITEM_BLOCKS_DOORWAY", "门口需要留出通行空间",
+                                  itemId=item.id, doorwayId=doorway.id)
+
+
+def _check_floor(floor: FloorLayout, boundary: Polygon, height: float,
+                 item_types: dict[str, ItemType] | None = None,
+                 previous: FloorLayout | None = None) -> None:
     require_unique((room.id for room in floor.rooms), "room")
     require_unique((wall.id for wall in floor.walls), "wall")
     require_unique((element.id for element in [*floor.doorways, *floor.windows, *floor.items]), "element")
@@ -855,9 +940,11 @@ def _check_floor(floor: FloorLayout, boundary: Polygon, height: float) -> None:
 
     for item in floor.items:
         _check_item(item, room_polygons, room_records, wall_records)
+    _check_item_relations(floor, item_types or {}, wall_records, previous)
 
 
-def check_layout(home: HomeLayout) -> HomeLayout:
+def check_layout(home: HomeLayout, item_types: dict[str, ItemType] | None = None,
+                 previous: HomeLayout | None = None) -> HomeLayout:
     if home.schema_version != SCHEMA_VERSION:
         raise LayoutError("UNSUPPORTED_LAYOUT_VERSION", "不支持的布局 schema 版本",
                           schemaVersion=home.schema_version)
@@ -881,7 +968,9 @@ def check_layout(home: HomeLayout) -> HomeLayout:
             floor.boundary, floorId=floor.id)
         if not outer.covers(floor_boundary):
             raise LayoutError("FLOOR_OUTSIDE_HOME", "楼层轮廓超出房屋轮廓", floorId=floor.id)
-        _check_floor(floor, floor_boundary, height)
+        _check_floor(floor, floor_boundary, height, item_types,
+                     next((candidate for candidate in previous.floors if candidate.id == floor.id), None)
+                     if previous is not None else None)
         floor_room_ids.extend(room.id for room in floor.rooms)
         floor_element_ids.extend(
             element.id for element in [*floor.doorways, *floor.windows, *floor.items])
@@ -1054,6 +1143,8 @@ class ManageLayout:
         return self._repository.preview_archive(request)
 
     def save(self, request: SaveHome) -> HomeView:
+        item_types = {item_type.id: item_type for item_type in self._repository.item_types()}
+
         def change(current: HomeLayout | None) -> HomeLayout:
             home = require_home(current)
             check_revision(request.revision, home.revision, entity="home")
@@ -1123,7 +1214,7 @@ class ManageLayout:
                 boundary=request.boundary,
                 default_floor_height_cm=default_height + delta,
                 floors=floors,
-            ))
+            ), item_types, current)
 
         return view(self._repository.update(change, archive_token=request.archive_token))
 
@@ -1190,6 +1281,8 @@ class ManageLayout:
 
     def _edit_floor(self, floor_id: str, home_revision: int, revision: int,
                     edit: Callable[[FloorLayout], FloorLayout]) -> FloorView:
+        item_types = {item_type.id: item_type for item_type in self._repository.item_types()}
+
         def change(current: HomeLayout | None) -> HomeLayout:
             home = require_home(current)
             # 事务内读取的是最新整屋。其他楼层的独立保存不改变本层版本，
@@ -1203,7 +1296,7 @@ class ManageLayout:
                 "revision": home.revision + 1,
                 "floors": [updated if old.id == floor_id else old for old in home.floors],
             })
-            return check_layout(updated_home)
+            return check_layout(updated_home, item_types, current)
 
         return self._floor_view(view(self._repository.update(change)), floor_id)
 

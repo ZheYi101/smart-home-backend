@@ -16,6 +16,7 @@ MIGRATIONS = (
     MIGRATION_DIR / "008-account-ownership.sql",
     MIGRATION_DIR / "009-photo-templates.sql",
     MIGRATION_DIR / "010-floor-archive.sql",
+    MIGRATION_DIR / "011-window-device.sql",
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 

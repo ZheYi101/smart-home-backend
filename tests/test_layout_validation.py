@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from app.application.layout import (
-    CreateHome, Dimensions, Doorway, FloorPosition, ImportItems, Item, LayoutError,
+    CreateHome, Dimensions, DoorSwing, Doorway, FloorPosition, ImportItems, Item, LayoutError,
     ManageLayout, Point, Room, SaveFloor, Wall, WallPosition, Window,
 )
 from app.persistence.layout import SQLiteLayoutRepository
@@ -51,6 +51,40 @@ class LayoutValidationTest(unittest.TestCase):
             revision=floor.revision, home_revision=floor.home_revision, rooms=rooms,
             walls=[self.wall], **contents,
         ))
+
+    def test_curtain_requires_window_on_same_wall(self):
+        curtain = Item(
+            id="curtain", name="窗帘", item_type_id="builtin.curtain", room_id="left",
+            wall_id="w", anchor_type="wall",
+            dimensions=Dimensions(width_cm=120, depth_cm=12, height_cm=220),
+            position=WallPosition(offset_cm=200, z_cm=110),
+        )
+        with self.assertRaises(LayoutError) as failed:
+            self.save(self.first.id, [self.left], items=[curtain])
+        self.assertEqual(failed.exception.code, "ITEM_REQUIRES_WINDOW")
+
+        window = Window(
+            id="win", name="窗户", item_type_id="builtin.window", wall_id="w", room_id="left",
+            offset_cm=200, width_cm=100, bottom_cm=90, height_cm=120,
+        )
+        saved = self.save(self.first.id, [self.left], items=[curtain], windows=[window])
+        self.assertEqual([item.id for item in saved.items], ["curtain"])
+
+    def test_item_cannot_block_doorway_clearance(self):
+        doorway = Doorway(
+            id="door", name="门洞", item_type_id="builtin.doorway", wall_id="w",
+            room_ids=["left", "right"], offset_cm=300, width_cm=90, bottom_cm=0, height_cm=210,
+        )
+        blocking = self.lamp.model_copy(update={
+            "position": FloorPosition(x_cm=360, y_cm=300, z_cm=70),
+        })
+        with self.assertRaises(LayoutError) as failed:
+            self.save(self.first.id, [self.left, self.right], items=[blocking], doorways=[doorway])
+        self.assertEqual(failed.exception.code, "ITEM_BLOCKS_DOORWAY")
+
+        saved = self.save(self.first.id, [self.left, self.right], items=[self.lamp], doorways=[doorway])
+        self.assertEqual([item.id for item in saved.items], ["lamp"])
+
 
     def import_to(self, floor, items):
         return self.layouts.import_items(floor.id, ImportItems(
@@ -146,3 +180,20 @@ class LayoutValidationTest(unittest.TestCase):
         saved = self.save(self.first.id, [self.left, self.right], doorways=[door], windows=[window])
         self.assertIsNotNone(saved.doorways[0].device_id)
         self.assertIsNone(saved.windows[0].room_id)
+
+    def test_door_swing_is_saved_with_the_layout(self):
+        door = Doorway(
+            id="door", name="门洞", item_type_id="builtin.doorway", wall_id="w",
+            room_ids=["left", "right"], offset_cm=300, width_cm=90, bottom_cm=0, height_cm=210,
+            swing=DoorSwing(room_id="right", hinge="end"),
+        )
+        saved = self.save(self.first.id, [self.left, self.right], doorways=[door])
+        self.assertEqual(saved.doorways[0].swing, DoorSwing(room_id="right", hinge="end"))
+        # 重新读取会经过快照 JSON，开向和铰链端都不能丢。
+        self.assertEqual(self.layouts.floor(self.first.id).doorways[0].swing,
+                         DoorSwing(room_id="right", hinge="end"))
+
+        with self.assertRaises(LayoutError) as failed:
+            self.save(self.first.id, [self.left, self.right], doorways=[
+                door.model_copy(update={"swing": DoorSwing(room_id="missing")})])
+        self.assertEqual(failed.exception.code, "INVALID_DOOR_SWING")

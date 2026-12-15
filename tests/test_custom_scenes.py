@@ -290,7 +290,7 @@ class LayoutJsonTest(unittest.TestCase):
         self.assertEqual(saved.doorways[0].room_ids, ["left", "right"])
         self.assertEqual(saved.windows[0].room_id, "right")
         self.assertIsNone(saved.doorways[0].device_id)
-        self.assertIsNone(saved.windows[0].device_id)
+        self.assertIsNotNone(saved.windows[0].device_id)
         self.assertIsNotNone(saved.items[0].device_id)
 
         reloaded = self.layouts.read().floors[0]
@@ -303,7 +303,7 @@ class LayoutJsonTest(unittest.TestCase):
 
         with closing(self.database.connect()) as connection:
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 2)
+            self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 3)
 
 
 class LayoutMigrationTest(unittest.TestCase):
