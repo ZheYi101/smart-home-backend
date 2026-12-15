@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已接入 SQLite 和布局 JSON 接口。`homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门洞、窗户和物品位置的唯一持久化来源；房间、物品、门窗的名称和模板等身份信息保存在关系表，`items.element_kind` 区分普通物品、门洞和窗户。物品支持地面、墙面、吊顶三种安装方式，家具和门窗模板由 `item_types` 管理，含默认尺寸、安装方式、程序化渲染键和示意图。可控元素保存时自动绑定设备；配置 `device_type_id` 的智能门和电动窗同样走设备命令与确认状态流程。设备支持命令下发、确认状态、状态历史和 `/ws/state` 实时推送，内置模拟器可切换在线/离线并注入失败或延迟。场景模块提供回家、离家、睡眠预设、逐步运行记录和环境读数注入；动态温控按季节、室内外温度和湿度计算目标温度，并以 1°C 滞回控制空调，支持手动接管与离家结束会话。业务接口和实时连接使用家庭账户。场景页还可按一次模拟采样触发低照开灯、高湿除湿或无人关闭。
+已接入 SQLite 和布局 JSON 接口。`homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门洞、窗户和物品位置的唯一持久化来源；房间、物品、门窗的名称和模板等身份信息保存在关系表，`items.element_kind` 区分普通物品、门洞和窗户。物品支持地面、墙面、吊顶三种安装方式，家具和门窗模板由 `item_types` 管理，含默认尺寸、安装方式、程序化渲染键和示意图。可控元素保存时自动绑定设备；配置 `device_type_id` 的智能门和电动窗同样走设备命令与确认状态流程。设备支持命令下发、确认状态、状态历史和 `/ws/state` 实时推送，内置模拟器可切换在线/离线并注入失败或延迟。场景模块提供回家、离家、睡眠预设、逐步运行记录和环境读数注入；动态温控按季节、室内外温度和湿度计算目标温度，并以 1°C 滞回控制空调，支持手动接管与离家结束会话。业务接口和实时连接按账号隔离。场景页还可按一次模拟采样触发低照开灯、高湿除湿或无人关闭。
 
 ## 本机启动
 
@@ -16,23 +16,49 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 
 也可执行 `sh start.sh`。服务启动时初始化或迁移 `data/smart-home.sqlite3`。可通过 `SMART_HOME_DB_PATH` 指定另一个数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
 
-**迁移 007 会重建开发库并清空旧户型、设备、场景、环境、账号和会话数据。** 升级前请停止旧服务。应用首次升级 v1～v6 库时，先在同目录生成并校验 `<原文件名>.pre007-<随机串>.sqlite3`，日志会显示路径。备份失败则停止升级。新库不自动回填旧数据。需要查看原数据时，请用匹配原版本的后端打开备份的副本。不要直接手动执行 007 脚本，脚本本身不负责备份。
+**运行环境先按版本备份。** 停止旧后端后再启动本分支。应用自动备份并校验有版本的旧库。007 升到 010 会保留原布局、设备与历史，撤销旧会话。001～006 仍会经过原有 007 破坏性重建，备份不会自动导回。需要旧版数据时用原版后端打开备份副本。详见[数据库设计](docs/reference/database-design.md#原有数据如何交接)。
 
-与[全景首页和家庭管理分支](https://github.com/ZheYi101/smart-home-frontend/tree/feature/layout-device-consistency)配套联调。前端 #8 已接入新版几何协议，使用本分支还需要登录界面。开发时保持两个服务仅监听本机回环地址。代理转发原始 Host 和 Origin，浏览器从同一地址访问页面、HTTP 接口与 WebSocket。
+与[前端 #9](https://github.com/ZheYi101/smart-home-frontend/pull/9)配套联调。开发时保持两个服务仅监听本机回环地址。代理转发原始 Host 和 Origin，HTTP 与 WebSocket 使用同源地址。
 
-### 第一次登录
+### 登录与新建户型
 
-1. 启动后端再打开前端。空库从本机创建首个家庭管理员，用户名 2～40 个字符，密码至少 10 个字符。没有预设密码。直接测试接口时，在同源的 `/api/docs` 先调用 `POST /api/auth/setup`，已有管理员时用 `POST /api/auth/login`，请求体包含 `username` 和 `password`。
-2. 管理员可在账户页添加普通成员、保存房屋、维护模板和场景、注入模拟数据。成员可读取状态、控制设备和执行场景。公开的健康检查可用于启动探测。会话有效期 12 小时，退出后注销。
-3. 在一次性测试库运行 `uv run --locked python -m unittest discover -s tests` 验证接口、权限和控制逻辑。测试会在临时目录建库。
+1. 在服务所在电脑上访问前端，首次创建账号。用户名 2～40 个字符，密码至少 10 个字符，无预设口令。也可在同源 `/api/docs` 调用 `POST /api/auth/setup`。旧版管理员保留原住宅。只有历史演示身份的旧库由首位本机初始化的用户接手。
+2. 后续从登录页「注册新账号」，或从头像「退出并注册新账号」。新账号使用 `POST /api/auth/register`，原账号使用 `POST /api/auth/login`，均传 `username` 和 `password`。成功后自动登录，会话有效期 12 小时。旧成员账号保留凭据并改用独立工作区。每个账号最多拥有一套住宅，不再提供共享成员入口。
+3. 注册后先选「空白绘制」再点「从空白开始画」。也可显式选首层参考草稿，保存后才有可控设备。首次读取未配置预设时，回家优先玄关灯、客厅灯和客厅空调，睡眠优先卧室灯。[已保存的场景](docs/reference/backend-architecture.md#首次生成场景动作)不会因新增设备自动改绑。
+4. 在本仓库执行 `uv run --locked python -m unittest discover -s tests`。测试使用临时数据库和测试服务，无需外部密钥。[本轮验收记录](docs/records/2026-12-15-accounts-and-photo.md)
 
-现有部署只管理一户。管理员和普通成员登录后共享同一套多层房屋。配置从前端「家庭管理」进入。首次建家可选空白或参考户型，选择参考户型后还需保存首层，才会有可控制的设备。
+### 楼层与保存
 
-首次读取尚未配置的预设时，按房间用途和户型顺序选设备。回家优先玄关灯、客厅灯和客厅空调，睡眠优先卧室灯。已有场景不会自动改绑。旧库需要换灯时，在「场景与环境」编辑相应动作。参见[预设选择规则](docs/reference/backend-architecture.md#首次生成场景动作)与[家庭边界](docs/reference/database-design.md#家庭与楼层边界)。
+单层保存使用本层版本和读取时的整屋版本。其他层先保存不会阻塞本层。整屋设置按楼层 ID 核对版本与归属，重排后重算标高。删除已有楼层前先请求 `POST /api/home/archive-preview`，核对受影响的房间、设备、场景及温控，再提交整屋保存。历史保留，至少留一个已保存层。详见[并发与归档规则](docs/reference/database-design.md#删除已保存楼层)。
 
 在 `/api/docs` 可用 `POST /api/home` 创建空白户型。请求体 `{"widthCm": 800, "depthCm": 600, "floorCount": 2, "totalHeightCm": 560}` 会生成一栋两层房屋。随后用 `PUT /api/floors/{floorId}/layout` 提交 `rooms`、`walls`、`doorways`、`windows`、`items` 五类数组；房间携带 `ceilingHeightCm` 和 `vertices`，墙体使用 `start`/`end`，物品和门窗携带稳定 ID、模板、安装方式和几何。请求中的 `revision` 和 `homeRevision` 取自读取接口返回值。模板目录使用 `/api/item-types`。
 
 前端仓库的 Vite 开发代理默认访问该地址，并转发 `/api` 与 `/ws`。
+
+## 识图服务
+
+浏览器端「按墙线识别」、纸张校正和铺底图不需要后端模型。选项和密钥从前端头像 →「AI 识图设置」或「拍照画房」窗口配置。识图用例只生成候选，手绘与保存流程不依赖模型。
+
+### 本地识别照片
+
+在运行后端的电脑上点击「下载本地模型」。第一次需要访问 Hugging Face，后续使用 CPU 推理，无需外部密钥。其他客户端也能使用已准备好的模型，图片只交给本应用后端。识别支持部分常见家具，会建议房间类型和相对位置。照片不能提供准确尺寸。
+
+离线使用可先从 [Xenova/yolos-tiny](https://huggingface.co/Xenova/yolos-tiny) 取得 [onnx/model.onnx](https://huggingface.co/Xenova/yolos-tiny/blob/main/onnx/model.onnx)，放到数据库所在目录的 `vision-models/yolos-tiny-0dbdd37573.onnx`。校验值如下，模型文件不提交到 Git。
+
+```text
+SHA-256  0dbdd37573fb6b6ed836aa980ab729c81b659deec900799f37b6a09a57762e88
+bytes    26227993
+```
+
+感谢 [YOLOS-Tiny 的 ONNX 转换项目](https://huggingface.co/Xenova/yolos-tiny)（Apache-2.0）。推理过程参考[预处理配置](https://huggingface.co/Xenova/yolos-tiny/blob/main/preprocessor_config.json)和[标签映射](https://huggingface.co/Xenova/yolos-tiny/blob/main/config.json)。
+
+### 外部视觉 API
+
+内置[阿里云百炼北京地域](https://help.aliyun.com/zh/model-studio/vision)和 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。选支持图像输入的模型。百炼需要填写业务空间 ID。若使用其他兼容服务，在启动后端前设置 `SMART_HOME_VISION_BASE_URLS`，用逗号分隔受信的 API 根地址，例如 `http://127.0.0.1:1234/v1`。外部地址只接受 HTTPS，回环地址可以使用 HTTP。服务端自动附加 `/chat/completions`，不要在地址内包含凭据或查询参数。重启后即可在前端选择，填写模型和密钥。
+
+仅用户点击「发送图片并识别」时转交当前图片，第三方服务可能计费。API Key 来自当前浏览器页面，后端仅在本次请求中使用。切勿在请求日志中记录密钥或图片，使用远程后端时应同源部署并启用 HTTPS。详见[请求与返回约束](docs/reference/backend-architecture.md#拍照画房)。
+
+## 项目文档
 
 | 文档 | 内容 |
 | --- | --- |
@@ -44,6 +70,9 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 | [场景与环境迁移](app/persistence/migrations/005-scenes-environment.sql) | 初始化回家、离家、睡眠预设，增加环境样本季节字段和演示用户 |
 | [自定义场景迁移](app/persistence/migrations/006-custom-scenes.sql) | 支持多个自定义场景并保留预设唯一性 |
 | [布局 JSON 重建迁移](app/persistence/migrations/007-layout-json-rebuild.sql) | 开发期破坏性重建：布局几何集中到 `homes.layout_json`，统一物品/门洞/窗户身份，扩展模板与门窗设备类型 |
+| [账号归属 008](app/persistence/migrations/008-account-ownership.sql) | 保留原有业务编号与历史，按账号隔离所有业务数据 |
+| [识图模板 009](app/persistence/migrations/009-photo-templates.sql) | 为已有模板库补足六种普通物品 |
+| [楼层归档 010](app/persistence/migrations/010-floor-archive.sql) | 保存归档几何和解除的场景引用 |
 | [前端仓库](https://github.com/ZheYi101/smart-home-frontend) 的 `docs/README.md` | 前端页面、交互设计、UI 风格与联调记录 |
 
 ## 开发协作

@@ -15,6 +15,7 @@
 
 按日期记录实际发生的变更、决策原因、验证结果和待办，最近的条目放在最上面。有源码、验证证据或 PR 时附链接。影响长期规则的决策同时更新对应的 `reference/` 文档，并从记录链接过去。
 
+- [独立账号、拍照画房和楼层归档验收](records/2026-12-15-accounts-and-photo.md)
 - [开发与联调记录](records/development-log.md)
 
 启动方式见[项目 README](../README.md)，开发约定见 [AGENTS.md](../AGENTS.md)，运行时 SQL 迁移位于 [app/persistence/migrations/](../app/persistence/migrations/)。
