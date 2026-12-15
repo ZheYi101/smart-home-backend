@@ -164,18 +164,23 @@ class VisionTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "test.sqlite3")
             async with app.router.lifespan_context(app), httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 5010)), base_url="http://test"
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 5010)), base_url="http://127.0.0.1"
             ) as client:
                 url = "/api/vision/recognize"
                 self.assertEqual((await client.post(url, json={})).status_code, 401)
                 self.assertEqual((await client.get("/api/vision/providers")).status_code, 401)
-                login = await client.post("/api/auth/setup", json={"username": "test", "password": secrets.token_urlsafe(16)})
+                credentials = {"username": "test", "password": secrets.token_urlsafe(16)}
+                remote = {"host": "test"}
+                self.assertEqual((await client.post("/api/auth/setup", headers=remote, json=credentials)).status_code, 403)
+                login = await client.post("/api/auth/setup", json=credentials)
                 self.assertEqual(login.status_code, 201)
                 self.assertEqual((await client.get("/api/vision/providers")).status_code, 200)
-                state = await client.get("/api/vision/local-model")
+                local = await client.get("/api/vision/local-model")
+                self.assertTrue(local.json()["canPrepare"])
+                state = await client.get("/api/vision/local-model", headers=remote)
                 self.assertFalse(state.json()["ready"])
                 self.assertFalse(state.json()["canPrepare"])
-                self.assertEqual((await client.post("/api/vision/local-model")).status_code, 403)
+                self.assertEqual((await client.post("/api/vision/local-model", headers=remote)).status_code, 403)
                 data = {**self.data.model_dump(), "apiKey": self.key}
                 invalid = await client.post(url, json=dict(data, model="\n"))
                 self.assertEqual(invalid.status_code, 422)

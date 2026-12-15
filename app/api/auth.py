@@ -29,6 +29,11 @@ def same_origin(connection: HTTPConnection) -> bool:
     return origin is None or origin == f"{scheme}://{connection.url.netloc}"
 
 
+def is_local(request: Request) -> bool:
+    return bool(request.client and request.client.host in {"127.0.0.1", "::1"}
+                and request.url.hostname in {"127.0.0.1", "::1", "localhost"})
+
+
 def check_origin(request: Request) -> None:
     if request.method not in ("HEAD", "GET") and not same_origin(request):
         raise AccessError("INVALID_ORIGIN", "请从本应用发起操作", 403)
@@ -72,7 +77,7 @@ def build_auth_router(accounts: Accounts) -> APIRouter:
 
     @router.post("/setup", status_code=201)
     def setup(data: Credentials, request: Request, response: Response) -> Principal:
-        if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        if not is_local(request):
             raise AccessError("LOCAL_ONLY", "首次配置请在服务所在设备完成", 403)
         user = accounts.create(data.username, data.password, first_admin=True)
         return sign_in(user, request, response)

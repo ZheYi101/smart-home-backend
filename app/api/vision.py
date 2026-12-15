@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from app.api.auth import require_admin
+from app.api.auth import is_local, require_admin
 from app.application.vision import RecognizeLayout
 from app.domain.accounts import Principal
 from app.domain.vision import VisionError, VisionInput, VisionProvider, VisionResult
@@ -26,8 +26,7 @@ def build_vision_router(service: RecognizeLayout, options: list[VisionProvider])
         return {
             "ready": service.local.ready, "downloading": service.local.downloading,
             "progress": service.local.progress,
-            "canPrepare": bool(request.client and request.client.host in {"127.0.0.1", "::1"}
-                               and request.url.hostname in {"127.0.0.1", "::1", "localhost"}),
+            "canPrepare": is_local(request),
         }
 
     @router.get("/local-model", dependencies=[Depends(require_admin)])
