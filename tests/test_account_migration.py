@@ -34,7 +34,7 @@ class AccountMigrationTest(unittest.TestCase):
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             with closing(database.for_owner("b").connect()) as db:
                 self.assertIsNone(db.execute("SELECT 1 FROM own_homes").fetchone())
-                self.assertEqual(db.execute("SELECT count(*) FROM own_item_types").fetchone()[0], 10)
+                self.assertEqual(db.execute("SELECT count(*) FROM own_item_types").fetchone()[0], 16)
                 self.assertIsNone(db.execute("SELECT 1 FROM own_item_types WHERE name='自选灯'").fetchone())
                 self.assertEqual(tuple(db.execute("SELECT role, password_hash FROM users WHERE id='b'").fetchone()),
                                  ("admin", "old-digest"))

@@ -16,6 +16,11 @@ from app.api.health import build_health_router
 from app.api.layout import build_layout_router, invalid_request, layout_error
 from app.api.scenes import build_scene_router, scene_error
 from app.api.state import build_state_router
+from app.api.vision import build_vision_router, vision_error
+from app.application.vision import RecognizeLayout
+from app.domain.vision import VisionError
+from app.integrations.local_photo import LocalPhoto
+from app.integrations.vision import ChatVision, providers
 from app.application.health import GetSystemHealth
 from app.application.layout import LayoutError
 from app.domain.devices import DeviceError
@@ -53,12 +58,17 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.accounts = accounts
     app.state.workspaces = workspaces
     app.add_exception_handler(AccessError, access_error)
+    app.add_exception_handler(VisionError, vision_error)
     app.add_exception_handler(LayoutError, layout_error)
     app.add_exception_handler(DeviceError, device_error)
     app.add_exception_handler(SceneError, scene_error)
     app.add_exception_handler(RequestValidationError, invalid_request)
     app.include_router(build_health_router(GetSystemHealth(database)), prefix="/api")
     app.include_router(build_auth_router(accounts), prefix="/api")
+    options = providers()
+    local = LocalPhoto(path.resolve().parent / "vision-models")
+    vision = RecognizeLayout(ChatVision(options), local)
+    app.include_router(build_vision_router(vision, options), prefix="/api")
     for router in (build_layout_router(), build_device_router(), build_scene_router(),
                    build_environment_router()):
         app.include_router(router, prefix="/api")

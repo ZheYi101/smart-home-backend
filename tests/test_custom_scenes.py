@@ -359,7 +359,7 @@ class LayoutMigrationTest(unittest.TestCase):
                 self.assertIn("element_kind", item_columns)
                 self.assertNotIn("floor_id", item_columns)
                 self.assertIn("image_ref", item_type_columns)
-                self.assertEqual(connection.execute("SELECT count(*) FROM item_types").fetchone()[0], 10)
+                self.assertEqual(connection.execute("SELECT count(*) FROM item_types").fetchone()[0], 16)
                 self.assertEqual(connection.execute("SELECT count(*) FROM device_types").fetchone()[0], 5)
                 self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 0)
                 self.assertEqual(connection.execute("SELECT count(*) FROM homes").fetchone()[0], 0)
