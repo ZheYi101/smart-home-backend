@@ -12,17 +12,17 @@ from app.persistence.sqlite import SQLiteDatabase
 SAMPLE_QUERY = """
     SELECT id, room_id, observed_at, indoor_c, outdoor_c, humidity_percent,
            illuminance_lux, occupied, source, season
-    FROM environment_samples
+    FROM own_environment_samples
 """
 
 SESSION_QUERY = """
     SELECT ts.id, ts.device_id, ts.run_id, ts.room_id, ts.mode, ts.target_c,
            ts.calculation_json, ts.started_at, ts.ended_at,
            i.name AS device_name, r.name AS room_name
-    FROM temperature_sessions AS ts
-    JOIN devices AS d ON d.id = ts.device_id
-    JOIN items AS i ON i.id = d.item_id
-    JOIN rooms AS r ON r.id = ts.room_id
+    FROM own_temperature_sessions AS ts
+    JOIN own_devices AS d ON d.id = ts.device_id
+    JOIN own_items AS i ON i.id = d.item_id
+    JOIN own_rooms AS r ON r.id = ts.room_id
 """
 
 
@@ -33,14 +33,14 @@ class SQLiteEnvironmentRepository:
     def rooms(self) -> list[tuple[str, str]]:
         with closing(self._database.connect()) as connection:
             rows = connection.execute(
-                "SELECT id, name FROM rooms WHERE archived_at IS NULL ORDER BY name, id"
+                "SELECT id, name FROM own_rooms WHERE archived_at IS NULL ORDER BY name, id"
             ).fetchall()
             return [(row["id"], row["name"]) for row in rows]
 
     def room_exists(self, room_id: str) -> bool:
         with closing(self._database.connect()) as connection:
             return connection.execute(
-                "SELECT 1 FROM rooms WHERE id = ? AND archived_at IS NULL", (room_id,),
+                "SELECT 1 FROM own_rooms WHERE id = ? AND archived_at IS NULL", (room_id,),
             ).fetchone() is not None
 
     def latest_for_room(self, room_id: str) -> EnvironmentSample | None:
@@ -106,7 +106,7 @@ class SQLiteEnvironmentRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             device = connection.execute(
-                "SELECT item_id FROM devices WHERE id = ? AND archived_at IS NULL", (device_id,),
+                "SELECT item_id FROM own_devices WHERE id = ? AND archived_at IS NULL", (device_id,),
             ).fetchone()
             locations = SQLiteLayoutRepository(self._database).item_locations(connection)
             if device is None or locations.get(device["item_id"], (None, None))[1] != room_id:
@@ -146,7 +146,7 @@ class SQLiteEnvironmentRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
-                SELECT id, calculation_json FROM temperature_sessions
+                SELECT id, calculation_json FROM own_temperature_sessions
                 WHERE device_id = ? AND ended_at IS NULL
             """, (device_id,)).fetchone()
             if row is None:
@@ -156,7 +156,7 @@ class SQLiteEnvironmentRepository:
                 calculation["endReason"] = reason
             connection.execute("""
                 UPDATE temperature_sessions SET ended_at = ?, calculation_json = ?
-                WHERE id = ?
+                WHERE owner_id = current_owner() AND id = ?
             """, (utc_now(), json.dumps(calculation, ensure_ascii=False), row["id"]))
             return True
 
@@ -167,7 +167,7 @@ class SQLiteEnvironmentRepository:
             updated = connection.execute("""
                 UPDATE temperature_sessions
                 SET calculation_json = json_set(calculation_json, '$.lastDecision', json(?))
-                WHERE id = ? AND ended_at IS NULL
+                WHERE owner_id = current_owner() AND id = ? AND ended_at IS NULL
             """, (json.dumps(decision, ensure_ascii=False), session_id))
             return self._session_with(connection, session_id) if updated.rowcount else None
 

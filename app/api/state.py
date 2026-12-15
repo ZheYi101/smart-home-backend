@@ -6,22 +6,26 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import COOKIE, same_origin
 from app.application.accounts import Accounts
-from app.control.events import EventBus
+from app.workspaces import Workspaces
 from app.domain.devices import utc_now
-from app.persistence.devices import SQLiteDeviceRepository
 
 
 def build_state_router(
-    events: EventBus, repository: SQLiteDeviceRepository, accounts: Accounts,
+    workspaces: Workspaces, accounts: Accounts,
 ) -> APIRouter:
     router = APIRouter()
 
     @router.websocket("/ws/state")
     async def state_socket(websocket: WebSocket) -> None:
         token = websocket.cookies.get(COOKIE)
-        if not same_origin(websocket) or not await run_in_threadpool(accounts.user, token):
+        user = await run_in_threadpool(accounts.user, token)
+        expected = websocket.query_params.get("account")
+        if not same_origin(websocket) or not user or (expected and expected != user.id):
             await websocket.close(code=4401)
             return
+        workspace = workspaces.for_user(user)
+        events = workspace.events
+        repository = workspace.device_repository
         await websocket.accept()
         queue = events.subscribe()
 

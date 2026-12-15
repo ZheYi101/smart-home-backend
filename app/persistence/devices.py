@@ -14,8 +14,8 @@ DEVICE_QUERY = """
     SELECT d.id AS device_id, d.item_id,
            d.device_type_id AS type_id, i.name, d.online, d.state_json,
            d.version, d.updated_at
-    FROM devices AS d
-    JOIN items AS i ON i.id = d.item_id
+    FROM own_devices AS d
+    JOIN own_items AS i ON i.id = d.item_id
 """
 
 
@@ -86,7 +86,7 @@ class SQLiteDeviceRepository:
             locations = self._locations(connection)
             devices = self._active(connection, locations)
             room_types = dict(connection.execute(
-                "SELECT id, room_type FROM rooms WHERE archived_at IS NULL"
+                "SELECT id, room_type FROM own_rooms WHERE archived_at IS NULL"
             ))
         order = {item_id: index for index, item_id in enumerate(locations)}
         devices.sort(key=lambda device: order.get(device.item_id, len(order)))
@@ -111,8 +111,8 @@ class SQLiteDeviceRepository:
             row = connection.execute("""
                 SELECT dc.capability_key, dc.value_type, dc.writable, dc.unit,
                        dc.constraints_json, dc.default_json
-                FROM devices AS d
-                JOIN device_capabilities AS dc ON dc.device_type_id = d.device_type_id
+                FROM own_devices AS d
+                JOIN own_device_capabilities AS dc ON dc.device_type_id = d.device_type_id
                 WHERE d.id = ? AND dc.capability_key = ?
             """, (device_id, capability)).fetchone()
             if row is None:
@@ -137,7 +137,7 @@ class SQLiteDeviceRepository:
     def _command_with(connection, device_id: str, request_id: str) -> CommandRecord | None:
         row = connection.execute("""
             SELECT request_id, device_id, actor_id, source, capability_key, value_json, status, reason
-            FROM device_commands WHERE device_id = ? AND request_id = ?
+            FROM own_device_commands WHERE device_id = ? AND request_id = ?
         """, (device_id, request_id)).fetchone()
         if row is None:
             return None
@@ -156,7 +156,7 @@ class SQLiteDeviceRepository:
         """待确认或最近成功的手动操作优先于环境联动，重启后仍生效。"""
         with closing(self._database.connect()) as connection:
             row = connection.execute("""
-                SELECT 1 FROM device_commands
+                SELECT 1 FROM own_device_commands
                 WHERE device_id = ? AND source = 'manual'
                   AND (status IN ('pending', 'running')
                        OR (status = 'succeeded' AND unixepoch(finished_at) >= unixepoch() - ?))
@@ -203,7 +203,7 @@ class SQLiteDeviceRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("""
                 UPDATE device_commands SET status = ?, reason = ?, finished_at = ?
-                WHERE device_id = ? AND request_id = ?
+                WHERE owner_id = current_owner() AND device_id = ? AND request_id = ?
             """, (status, reason, finished_at, device_id, request_id))
 
     def apply_state(
@@ -216,7 +216,7 @@ class SQLiteDeviceRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
-                SELECT online, state_json, version FROM devices
+                SELECT online, state_json, version FROM own_devices
                 WHERE id = ? AND archived_at IS NULL
             """, (device_id,)).fetchone()
             if row is None:
@@ -231,7 +231,7 @@ class SQLiteDeviceRepository:
             now = utc_now()
             connection.execute("""
                 UPDATE devices SET state_json = ?, version = ?, updated_at = ?
-                WHERE id = ?
+                WHERE owner_id = current_owner() AND id = ?
             """, (json.dumps(state, ensure_ascii=False), version, now, device_id))
             connection.execute("""
                 INSERT INTO device_state_history
@@ -248,7 +248,7 @@ class SQLiteDeviceRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
-                SELECT online, state_json, version FROM devices
+                SELECT online, state_json, version FROM own_devices
                 WHERE id = ? AND archived_at IS NULL
             """, (device_id,)).fetchone()
             if row is None:
@@ -262,7 +262,7 @@ class SQLiteDeviceRepository:
             now = utc_now()
             connection.execute("""
                 UPDATE devices SET online = ?, version = ?, updated_at = ?
-                WHERE id = ?
+                WHERE owner_id = current_owner() AND id = ?
             """, (1 if online else 0, version, now, device_id))
             connection.execute("""
                 INSERT INTO device_state_history
@@ -283,7 +283,7 @@ class SQLiteDeviceRepository:
     ) -> list[HistoryEntry]:
         query = """
             SELECT version, observed_at, online, state_json
-            FROM device_state_history WHERE device_id = ?
+            FROM own_device_state_history WHERE device_id = ?
         """
         parameters: list[object] = [device_id]
         if from_iso is not None:
@@ -311,6 +311,6 @@ class SQLiteDeviceRepository:
             cursor = connection.execute("""
                 UPDATE device_commands
                 SET status = 'failed', reason = '服务重启中断', finished_at = ?
-                WHERE status IN ('pending', 'running')
+                WHERE owner_id = current_owner() AND status IN ('pending', 'running')
             """, (utc_now(),))
             return cursor.rowcount

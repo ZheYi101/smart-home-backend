@@ -147,7 +147,7 @@ class SQLiteLayoutRepository:
 
     def _read(self, connection: Connection) -> HomeLayout | None:
         home = connection.execute(
-            "SELECT id, name, revision, layout_json FROM homes"
+            "SELECT id, name, revision, layout_json FROM own_homes"
         ).fetchone()
         if home is None:
             return None
@@ -159,26 +159,26 @@ class SQLiteLayoutRepository:
         floor_meta = {
             row["id"]: row
             for row in connection.execute(
-                "SELECT id, name, revision FROM floors WHERE home_id = ?", (home["id"],)
+                "SELECT id, name, revision FROM own_floors WHERE home_id = ?", (home["id"],)
             )
         }
         room_meta = {
             row["id"]: row
             for row in connection.execute(
-                "SELECT id, name, room_type FROM rooms WHERE archived_at IS NULL"
+                "SELECT id, name, room_type FROM own_rooms WHERE archived_at IS NULL"
             )
         }
         item_meta = {
             row["id"]: row
             for row in connection.execute("""
                 SELECT id, element_kind, item_type_id, name, properties_json, anchor_type
-                FROM items WHERE archived_at IS NULL
+                FROM own_items WHERE archived_at IS NULL
             """)
         }
         device_meta = {
             row["item_id"]: row["id"]
             for row in connection.execute(
-                "SELECT id, item_id FROM devices WHERE archived_at IS NULL"
+                "SELECT id, item_id FROM own_devices WHERE archived_at IS NULL"
             )
         }
 
@@ -330,7 +330,7 @@ class SQLiteLayoutRepository:
         # 同一次事务收尾，读者不会看到“新房间 + 旧会话”。
         active = connection.execute("""
             SELECT t.id, t.room_id, d.item_id
-            FROM temperature_sessions t JOIN devices d ON t.device_id = d.id
+            FROM own_temperature_sessions t JOIN own_devices d ON t.device_id = d.id
             WHERE t.ended_at IS NULL
         """).fetchall()
         if not active:
@@ -342,7 +342,7 @@ class SQLiteLayoutRepository:
                 connection.execute("""
                     UPDATE temperature_sessions
                     SET ended_at = ?, calculation_json = json_set(calculation_json, '$.endReason', ?)
-                    WHERE id = ? AND ended_at IS NULL
+                    WHERE owner_id = current_owner() AND id = ? AND ended_at IS NULL
                 """, (datetime.now(UTC).isoformat(timespec="milliseconds"),
                       "设备已移动或移除，原房间自动温控结束", row["id"]))
 
@@ -355,14 +355,14 @@ class SQLiteLayoutRepository:
         now = datetime.now(UTC).isoformat(timespec="milliseconds")
         connection.execute("""
             INSERT INTO homes (id, name, layout_json, revision) VALUES (?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET name=excluded.name, layout_json=excluded.layout_json,
+            ON CONFLICT(owner_id, id) DO UPDATE SET name=excluded.name, layout_json=excluded.layout_json,
                 revision=excluded.revision
         """, (updated.id, updated.name, encode_layout(updated), updated.revision))
 
         templates = {
             row["id"]: row
             for row in connection.execute(
-                "SELECT id, element_kind, device_type_id, default_anchor_type, config_schema_json FROM item_types"
+                "SELECT id, element_kind, device_type_id, default_anchor_type, config_schema_json FROM own_item_types"
             )
         }
         active_room_ids: set[str] = set()
@@ -372,14 +372,14 @@ class SQLiteLayoutRepository:
             connection.execute("""
                 INSERT INTO floors (id, home_id, name, revision, updated_at)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET home_id=excluded.home_id, name=excluded.name,
+                ON CONFLICT(owner_id, id) DO UPDATE SET home_id=excluded.home_id, name=excluded.name,
                     revision=excluded.revision, updated_at=excluded.updated_at
             """, (floor.id, updated.id, floor.name, floor.revision, now))
 
             for room in floor.rooms:
                 saved_room = connection.execute("""
                     INSERT INTO rooms (id, name, room_type, archived_at) VALUES (?, ?, ?, NULL)
-                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, room_type=excluded.room_type
+                    ON CONFLICT(owner_id, id) DO UPDATE SET name=excluded.name, room_type=excluded.room_type
                     WHERE rooms.archived_at IS NULL
                 """, (room.id, room.name, room.room_type))
                 if saved_room.rowcount == 0:
@@ -396,7 +396,7 @@ class SQLiteLayoutRepository:
         for floor in previous.floors:
             for room in floor.rooms:
                 if room.id not in active_room_ids:
-                    connection.execute("UPDATE rooms SET archived_at = ? WHERE id = ?", (now, room.id))
+                    connection.execute("UPDATE rooms SET archived_at = ? WHERE owner_id = current_owner() AND id = ?", (now, room.id))
             for element in [*floor.doorways, *floor.windows, *floor.items]:
                 if element.id not in active_element_ids:
                     self._archive_element(connection, element, now)
@@ -425,7 +425,7 @@ class SQLiteLayoutRepository:
                               elementId=element.id, anchorType=anchor_type)
 
         existing = connection.execute(
-            "SELECT element_kind, archived_at FROM items WHERE id = ?", (element.id,)
+            "SELECT element_kind, archived_at FROM own_items WHERE id = ?", (element.id,)
         ).fetchone()
         if existing is not None:
             if existing["element_kind"] != element.element_kind:
@@ -436,7 +436,7 @@ class SQLiteLayoutRepository:
                                   elementId=element.id)
 
         device = connection.execute(
-            "SELECT id, device_type_id FROM devices WHERE item_id = ? AND archived_at IS NULL",
+            "SELECT id, device_type_id FROM own_devices WHERE item_id = ? AND archived_at IS NULL",
             (element.id,),
         ).fetchone()
         if element.device_id is not None and (device is None or device["id"] != element.device_id):
@@ -449,7 +449,7 @@ class SQLiteLayoutRepository:
         connection.execute("""
             INSERT INTO items (id, element_kind, item_type_id, name, properties_json, anchor_type, archived_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
-            ON CONFLICT(id) DO UPDATE SET item_type_id=excluded.item_type_id, name=excluded.name,
+            ON CONFLICT(owner_id, id) DO UPDATE SET item_type_id=excluded.item_type_id, name=excluded.name,
                 properties_json=excluded.properties_json, anchor_type=excluded.anchor_type,
                 archived_at=NULL
         """, (
@@ -463,7 +463,7 @@ class SQLiteLayoutRepository:
 
         if device is not None:
             connection.execute(
-                "UPDATE devices SET archived_at = NULL WHERE id = ?", (device["id"],)
+                "UPDATE devices SET archived_at = NULL WHERE owner_id = current_owner() AND id = ?", (device["id"],)
             )
             return
 
@@ -471,7 +471,7 @@ class SQLiteLayoutRepository:
         if device_type_id is None:
             return
         capabilities = connection.execute("""
-            SELECT capability_key, default_json FROM device_capabilities WHERE device_type_id = ?
+            SELECT capability_key, default_json FROM own_device_capabilities WHERE device_type_id = ?
         """, (device_type_id,))
         state = {row["capability_key"]: json.loads(row["default_json"]) for row in capabilities}
         connection.execute("""
@@ -488,19 +488,19 @@ class SQLiteLayoutRepository:
     ) -> None:
         if element.device_id is not None:
             scene = connection.execute(
-                "SELECT scene_id FROM scene_actions WHERE device_id = ? LIMIT 1",
+                "SELECT scene_id FROM own_scene_actions WHERE device_id = ? LIMIT 1",
                 (element.device_id,),
             ).fetchone()
             pending = connection.execute("""
-                SELECT request_id FROM device_commands
+                SELECT request_id FROM own_device_commands
                 WHERE device_id = ? AND status IN ('pending', 'running') LIMIT 1
             """, (element.device_id,)).fetchone()
             if scene is not None or pending is not None:
                 raise LayoutError("DEVICE_IN_USE", "请先解除场景引用并等待设备命令结束", 409,
                                   elementId=element.id)
-            connection.execute("UPDATE devices SET archived_at = ? WHERE id = ?",
+            connection.execute("UPDATE devices SET archived_at = ? WHERE owner_id = current_owner() AND id = ?",
                                (now, element.device_id))
-        connection.execute("UPDATE items SET archived_at = ? WHERE id = ?", (now, element.id))
+        connection.execute("UPDATE items SET archived_at = ? WHERE owner_id = current_owner() AND id = ?", (now, element.id))
 
     def item_types(self) -> list[ItemType]:
         with closing(self._database.connect()) as connection:
@@ -508,7 +508,7 @@ class SQLiteLayoutRepository:
                 SELECT id, element_kind, name, category, width_cm, depth_cm, height_cm,
                        icon_ref, image_ref, default_anchor_type, config_schema_json,
                        render_key, device_type_id
-                FROM item_types ORDER BY element_kind, category, name, id
+                FROM own_item_types ORDER BY element_kind, category, name, id
             """)
             return [self._item_type(row) for row in rows]
 
@@ -536,7 +536,7 @@ class SQLiteLayoutRepository:
                 SELECT id, element_kind, name, category, width_cm, depth_cm, height_cm,
                        icon_ref, image_ref, default_anchor_type, config_schema_json,
                        render_key, device_type_id
-                FROM item_types WHERE id = ?
+                FROM own_item_types WHERE id = ?
             """, (type_id,)).fetchone()
             return None if row is None else self._item_type(row)
 
@@ -544,7 +544,7 @@ class SQLiteLayoutRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             conflict = connection.execute("""
-                SELECT id FROM item_types
+                SELECT id FROM own_item_types
                 WHERE element_kind = ? AND name = ? AND id <> ?
             """, (item_type.element_kind, item_type.name, item_type.id)).fetchone()
             if conflict is not None:
@@ -552,18 +552,18 @@ class SQLiteLayoutRepository:
                                   name=item_type.name, elementKind=item_type.element_kind)
             if item_type.device_type_id is not None:
                 device_type = connection.execute(
-                    "SELECT 1 FROM device_types WHERE id = ?", (item_type.device_type_id,)
+                    "SELECT 1 FROM own_device_types WHERE id = ?", (item_type.device_type_id,)
                 ).fetchone()
                 if device_type is None:
                     raise LayoutError("UNKNOWN_DEVICE_TYPE", "设备类型不存在", 422,
                                       typeId=item_type.device_type_id)
             existing = connection.execute("""
                 SELECT element_kind, default_anchor_type, device_type_id
-                FROM item_types WHERE id = ?
+                FROM own_item_types WHERE id = ?
             """, (item_type.id,)).fetchone()
             if existing is not None:
                 for instance in connection.execute("""
-                    SELECT id, properties_json FROM items
+                    SELECT id, properties_json FROM own_items
                     WHERE item_type_id = ? AND archived_at IS NULL
                 """, (item_type.id,)):
                     check_instance_properties(item_type.config_schema,
@@ -575,7 +575,7 @@ class SQLiteLayoutRepository:
                 )
                 if changed:
                     used = connection.execute(
-                        "SELECT 1 FROM items WHERE item_type_id = ? LIMIT 1", (item_type.id,)
+                        "SELECT 1 FROM own_items WHERE item_type_id = ? LIMIT 1", (item_type.id,)
                     ).fetchone()
                     if used is not None:
                         raise LayoutError(
@@ -589,7 +589,7 @@ class SQLiteLayoutRepository:
                      icon_ref, image_ref, default_anchor_type, config_schema_json,
                      render_key, device_type_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET element_kind=excluded.element_kind,
+                ON CONFLICT(owner_id, id) DO UPDATE SET element_kind=excluded.element_kind,
                     name=excluded.name, category=excluded.category, width_cm=excluded.width_cm,
                     depth_cm=excluded.depth_cm, height_cm=excluded.height_cm,
                     icon_ref=excluded.icon_ref, image_ref=excluded.image_ref,
@@ -610,8 +610,8 @@ class SQLiteLayoutRepository:
                 SELECT dt.id AS device_type_id, dt.name AS device_name,
                        dc.capability_key, dc.value_type, dc.writable, dc.unit,
                        dc.constraints_json, dc.default_json
-                FROM device_types AS dt
-                LEFT JOIN device_capabilities AS dc ON dc.device_type_id = dt.id
+                FROM own_device_types AS dt
+                LEFT JOIN own_device_capabilities AS dc ON dc.device_type_id = dt.id
                 ORDER BY dt.name, dt.id, dc.capability_key
             """)
             grouped: dict[str, dict] = {}
@@ -630,14 +630,14 @@ class SQLiteLayoutRepository:
     def device_type(self, type_id: str) -> DeviceType | None:
         with closing(self._database.connect()) as connection:
             type_row = connection.execute(
-                "SELECT id, name FROM device_types WHERE id = ?", (type_id,)
+                "SELECT id, name FROM own_device_types WHERE id = ?", (type_id,)
             ).fetchone()
             if type_row is None:
                 return None
             rows = connection.execute("""
                 SELECT device_type_id, capability_key, value_type, writable, unit,
                        constraints_json, default_json
-                FROM device_capabilities WHERE device_type_id = ? ORDER BY capability_key
+                FROM own_device_capabilities WHERE device_type_id = ? ORDER BY capability_key
             """, (type_id,))
             return DeviceType(id=type_id, name=type_row["name"],
                               capabilities=[self._capability(row) for row in rows])
@@ -661,7 +661,7 @@ class SQLiteLayoutRepository:
             states = [
                 json.loads(row["state_json"])
                 for row in connection.execute("""
-                    SELECT state_json FROM devices
+                    SELECT state_json FROM own_devices
                     WHERE device_type_id = ? AND archived_at IS NULL
                 """, (type_id,))
             ]
@@ -669,8 +669,8 @@ class SQLiteLayoutRepository:
                 row["capability_key"]
                 for row in connection.execute("""
                     SELECT DISTINCT sa.capability_key
-                    FROM scene_actions AS sa
-                    JOIN devices AS d ON d.id = sa.device_id
+                    FROM own_scene_actions AS sa
+                    JOIN own_devices AS d ON d.id = sa.device_id
                     WHERE d.device_type_id = ? AND sa.capability_key IS NOT NULL
                 """, (type_id,))
             ]
@@ -680,7 +680,7 @@ class SQLiteLayoutRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             conflict = connection.execute(
-                "SELECT id FROM device_types WHERE name = ? AND id <> ?",
+                "SELECT id FROM own_device_types WHERE name = ? AND id <> ?",
                 (device_type.name, device_type.id),
             ).fetchone()
             if conflict is not None:
@@ -688,19 +688,19 @@ class SQLiteLayoutRepository:
                                   name=device_type.name)
             connection.execute("""
                 INSERT INTO device_types (id, name) VALUES (?, ?)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name
+                ON CONFLICT(owner_id, id) DO UPDATE SET name=excluded.name
             """, (device_type.id, device_type.name))
             existing_keys = {
                 row["capability_key"]
                 for row in connection.execute(
-                    "SELECT capability_key FROM device_capabilities WHERE device_type_id = ?",
+                    "SELECT capability_key FROM own_device_capabilities WHERE device_type_id = ?",
                     (device_type.id,),
                 )
             }
             new_keys = {capability.key for capability in device_type.capabilities}
             for key in existing_keys - new_keys:
                 connection.execute(
-                    "DELETE FROM device_capabilities WHERE device_type_id = ? AND capability_key = ?",
+                    "DELETE FROM device_capabilities WHERE owner_id = current_owner() AND device_type_id = ? AND capability_key = ?",
                     (device_type.id, key),
                 )
             for capability in device_type.capabilities:
@@ -716,7 +716,7 @@ class SQLiteLayoutRepository:
                         (device_type_id, capability_key, value_type, writable, unit,
                          constraints_json, default_json)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(device_type_id, capability_key) DO UPDATE SET
+                    ON CONFLICT(owner_id, device_type_id, capability_key) DO UPDATE SET
                         value_type=excluded.value_type, writable=excluded.writable,
                         unit=excluded.unit, constraints_json=excluded.constraints_json,
                         default_json=excluded.default_json
@@ -730,7 +730,7 @@ class SQLiteLayoutRepository:
                         for capability in device_type.capabilities}
             now = datetime.now(UTC).isoformat(timespec="milliseconds")
             devices = connection.execute("""
-                SELECT id, state_json FROM devices
+                SELECT id, state_json FROM own_devices
                 WHERE device_type_id = ? AND archived_at IS NULL
             """, (device_type.id,)).fetchall()
             for device in devices:
@@ -743,13 +743,13 @@ class SQLiteLayoutRepository:
                 if changed:
                     connection.execute("""
                         UPDATE devices SET state_json = ?, version = version + 1, updated_at = ?
-                        WHERE id = ?
+                        WHERE owner_id = current_owner() AND id = ?
                     """, (json.dumps(state, ensure_ascii=False), now, device["id"]))
 
     def element_exists(self, element_id: str) -> bool:
         with closing(self._database.connect()) as connection:
             return connection.execute(
-                "SELECT 1 FROM items WHERE id = ?", (element_id,)
+                "SELECT 1 FROM own_items WHERE id = ?", (element_id,)
             ).fetchone() is not None
 
     def item_exists(self, item_id: str) -> bool:
@@ -759,7 +759,7 @@ class SQLiteLayoutRepository:
         if connection is None:
             with closing(self._database.connect()) as own:
                 return self.item_locations(own)
-        row = connection.execute("SELECT layout_json FROM homes").fetchone()
+        row = connection.execute("SELECT layout_json FROM own_homes").fetchone()
         if row is None:
             return {}
         snapshot = SnapshotHome.model_validate_json(row["layout_json"])

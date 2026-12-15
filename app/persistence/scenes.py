@@ -22,16 +22,16 @@ LocationIndex = Callable[[sqlite3.Connection], Locations]
 
 SCENE_QUERY = """
     SELECT id, kind, name, enabled, conditions_json, updated_at, use_default_actions
-    FROM scenes
+    FROM own_scenes
 """
 
 ACTION_QUERY = """
     SELECT sa.scene_id, sa.position, sa.action_type, sa.device_id,
            d.item_id, i.name AS device_name, sa.capability_key,
            sa.parameters_json, sa.delay_ms
-    FROM scene_actions AS sa
-    JOIN devices AS d ON d.id = sa.device_id
-    JOIN items AS i ON i.id = d.item_id
+    FROM own_scene_actions AS sa
+    JOIN own_devices AS d ON d.id = sa.device_id
+    JOIN own_items AS i ON i.id = d.item_id
 """
 
 RUN_QUERY = """
@@ -39,8 +39,8 @@ RUN_QUERY = """
            r.reason, r.created_at, r.finished_at,
            coalesce(json_extract(r.config_snapshot_json, '$.name'), s.name) AS scene_name,
            s.kind AS scene_kind
-    FROM scene_runs AS r
-    JOIN scenes AS s ON s.id = r.scene_id
+    FROM own_scene_runs AS r
+    JOIN own_scenes AS s ON s.id = r.scene_id
 """
 
 
@@ -134,7 +134,7 @@ class SQLiteSceneRepository:
             updated = connection.execute("""
                 UPDATE scenes SET name = coalesce(?, name), enabled = ?, conditions_json = ?,
                                   updated_at = ?, use_default_actions = 0
-                WHERE id = ?
+                WHERE owner_id = current_owner() AND id = ?
             """, (
                 name,
                 enabled,
@@ -144,7 +144,7 @@ class SQLiteSceneRepository:
             ))
             if updated.rowcount == 0:
                 raise KeyError(scene_id)
-            connection.execute("DELETE FROM scene_actions WHERE scene_id = ?", (scene_id,))
+            connection.execute("DELETE FROM scene_actions WHERE owner_id = current_owner() AND scene_id = ?", (scene_id,))
             self._insert_actions(connection, scene_id, actions)
             return self._require_scene_with(connection, scene_id)
 
@@ -153,8 +153,8 @@ class SQLiteSceneRepository:
             connection.execute("BEGIN IMMEDIATE")
             updated = connection.execute("""
                 UPDATE scenes SET updated_at = ?
-                WHERE id = ? AND use_default_actions = 1
-                  AND NOT EXISTS (SELECT 1 FROM scene_actions WHERE scene_id = ?)
+                WHERE owner_id = current_owner() AND id = ? AND use_default_actions = 1
+                  AND NOT EXISTS (SELECT 1 FROM own_scene_actions WHERE owner_id = current_owner() AND scene_id = ?)
             """, (utc_now(), scene_id, scene_id))
             if updated.rowcount:
                 self._insert_actions(connection, scene_id, actions)
@@ -247,7 +247,7 @@ class SQLiteSceneRepository:
             return None
         steps = connection.execute("""
             SELECT position, status, reason, details_json, finished_at
-            FROM scene_run_steps WHERE run_id = ? ORDER BY position
+            FROM own_scene_run_steps WHERE run_id = ? ORDER BY position
         """, (row["id"],)).fetchall()
         return self._run_from(row, steps)
 
@@ -261,7 +261,7 @@ class SQLiteSceneRepository:
             return None
         steps = connection.execute("""
             SELECT position, status, reason, details_json, finished_at
-            FROM scene_run_steps WHERE run_id = ? ORDER BY position
+            FROM own_scene_run_steps WHERE run_id = ? ORDER BY position
         """, (run_id,)).fetchall()
         return self._run_from(row, steps)
 
@@ -302,7 +302,7 @@ class SQLiteSceneRepository:
                 UPDATE scene_runs
                 SET status = ?, reason = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END,
                     version = version + 1
-                WHERE id = ?
+                WHERE owner_id = current_owner() AND id = ?
             """, (status, reason, 1 if finished else 0, utc_now(), run_id))
             return self._run_with(connection, run_id)
 
@@ -310,10 +310,10 @@ class SQLiteSceneRepository:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("""
                 UPDATE scene_run_steps SET status = 'running', reason = NULL, finished_at = NULL
-                WHERE run_id = ? AND position = ?
+                WHERE owner_id = current_owner() AND run_id = ? AND position = ?
             """, (run_id, position))
             connection.execute(
-                "UPDATE scene_runs SET version = version + 1 WHERE id = ?", (run_id,),
+                "UPDATE scene_runs SET version = version + 1 WHERE owner_id = current_owner() AND id = ?", (run_id,),
             )
             return self._run_with(connection, run_id)
 
@@ -327,7 +327,7 @@ class SQLiteSceneRepository:
     ) -> SceneRun | None:
         with closing(self._database.connect()) as connection, connection:
             row = connection.execute("""
-                SELECT details_json FROM scene_run_steps WHERE run_id = ? AND position = ?
+                SELECT details_json FROM own_scene_run_steps WHERE run_id = ? AND position = ?
             """, (run_id, position)).fetchone()
             current = json.loads(row["details_json"]) if row is not None else {}
             if details:
@@ -335,7 +335,7 @@ class SQLiteSceneRepository:
             connection.execute("""
                 UPDATE scene_run_steps
                 SET status = ?, reason = ?, details_json = ?, finished_at = ?
-                WHERE run_id = ? AND position = ?
+                WHERE owner_id = current_owner() AND run_id = ? AND position = ?
             """, (
                 status,
                 reason,
@@ -345,7 +345,7 @@ class SQLiteSceneRepository:
                 position,
             ))
             connection.execute(
-                "UPDATE scene_runs SET version = version + 1 WHERE id = ?", (run_id,),
+                "UPDATE scene_runs SET version = version + 1 WHERE owner_id = current_owner() AND id = ?", (run_id,),
             )
             return self._run_with(connection, run_id)
 
@@ -355,20 +355,20 @@ class SQLiteSceneRepository:
             connection.execute("""
                 UPDATE scene_run_steps
                 SET status = 'failed', reason = '服务重启中断', finished_at = ?
-                WHERE status = 'running'
-                  AND run_id IN (SELECT id FROM scene_runs WHERE status IN ('pending', 'running'))
+                WHERE owner_id = current_owner() AND status = 'running'
+                  AND run_id IN (SELECT id FROM own_scene_runs WHERE status IN ('pending', 'running'))
             """, (now,))
             connection.execute("""
                 UPDATE scene_run_steps
                 SET status = 'skipped', reason = '服务重启中断，未开始执行', finished_at = ?
-                WHERE status = 'pending'
-                  AND run_id IN (SELECT id FROM scene_runs WHERE status IN ('pending', 'running'))
+                WHERE owner_id = current_owner() AND status = 'pending'
+                  AND run_id IN (SELECT id FROM own_scene_runs WHERE status IN ('pending', 'running'))
             """, (now,))
             cursor = connection.execute("""
                 UPDATE scene_runs
                 SET status = 'failed', reason = '服务重启中断', finished_at = ?,
                     version = version + 1
-                WHERE status IN ('pending', 'running')
+                WHERE owner_id = current_owner() AND status IN ('pending', 'running')
             """, (now,))
             return cursor.rowcount
 

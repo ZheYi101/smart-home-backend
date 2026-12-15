@@ -338,10 +338,10 @@ class LayoutMigrationTest(unittest.TestCase):
             with closing(SQLiteDatabase(backup).connect()) as connection:
                 self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
                 self.assertEqual(connection.execute("SELECT name FROM homes").fetchone()[0], "原户型")
-            self.assertEqual(SCHEMA_VERSION, 7)
+            self.assertGreaterEqual(SCHEMA_VERSION, 8)
             self.assertTrue(database.is_ready())
             with closing(database.connect()) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
                 home_columns = {
                     row[1] for row in connection.execute("PRAGMA table_info(homes)")
@@ -353,6 +353,8 @@ class LayoutMigrationTest(unittest.TestCase):
                     row[1] for row in connection.execute("PRAGMA table_info(item_types)")
                 }
                 self.assertIn("layout_json", home_columns)
+                self.assertIn("owner_id", home_columns)
+                self.assertNotIn("singleton", home_columns)
                 self.assertNotIn("boundary_json", home_columns)
                 self.assertIn("element_kind", item_columns)
                 self.assertNotIn("floor_id", item_columns)

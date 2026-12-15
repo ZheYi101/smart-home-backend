@@ -1,4 +1,4 @@
-"""从 HTTP 入口检查角色、Cookie、幂等键和断线权限。"""
+"""从 HTTP 入口检查账号隔离、Cookie、幂等键和断线权限。"""
 from contextlib import closing
 from http.client import HTTPConnection
 import json
@@ -46,10 +46,12 @@ class AccessTest(unittest.TestCase):
         self.assertTrue(server.started)
         self.admin = {"username": "admin-test", "password": secrets.token_urlsafe(18)}
 
-    def api(self, status, path, data=None, cookie="", method=None, origin=None):
+    def api(self, status, path, data=None, cookie="", method=None, origin=None, account=None):
         with closing(HTTPConnection(self.host, timeout=5)) as http:
             headers = {"Cookie": cookie, "Content-Type": "application/json",
                        "Origin": origin or "http://" + self.host}
+            if account:
+                headers["X-Account-Id"] = account
             body = json.dumps(data) if data is not None else None
             http.request(method or ("GET" if data is None else "POST"), "/api/" + path, body, headers)
             response = http.getresponse()
@@ -61,32 +63,36 @@ class AccessTest(unittest.TestCase):
                 self.assertIn("SameSite=strict", cookie)
             return json.loads(content) if content else None, cookie.split(";")[0]
 
-    def test_setup_roles_and_logout(self):
+    def test_registration_scope_and_logout(self):
         self.api(401, "devices")
         self.assertEqual(self.api(401, "auth/me")[0]["code"], "SETUP_REQUIRED")
         self.api(403, "auth/setup", self.admin, origin="https://other.invalid")
         self.api(422, "auth/setup", dict(self.admin, password="short"))
-        _, owner = self.api(201, "auth/setup", self.admin)
+        self.api(409, "auth/register", self.admin)
+        first, owner = self.api(201, "auth/setup", self.admin)
         self.api(409, "auth/setup", self.admin)
         self.api(401, "auth/login", dict(self.admin, password="wrong"))
         self.assertEqual(self.api(200, "auth/me", cookie=owner)[0]["role"], "admin")
         credentials = {"username": "member", "password": secrets.token_urlsafe(18)}
-        self.api(201, "auth/members", credentials, owner)
-        _, member = self.api(200, "auth/login", credentials)
-        self.api(403, "auth/members", self.admin, member)
-        self.api(403, "home", {}, member)
-        self.api(403, "item-types", {}, member)
-        self.api(403, "scenes", {}, member)
-        self.api(403, "simulation/environment", {}, member)
-        self.api(403, "simulation/devices/test/fault", cookie=member)
-        self.api(403, "simulation/devices/test/fault", {}, member)
+        self.api(404, "auth/members", credentials, owner)
+        self.api(403, "auth/register", credentials, origin="https://other.invalid")
+        self.api(409, "auth/register", dict(self.admin, username="ADMIN-TEST"))
+        second, member = self.api(201, "auth/register", credentials)
+        self.assertNotEqual(first["id"], second["id"])
         self.api(403, "home", {}, owner, origin="https://other.invalid")
-        self.api(201, "home", {}, owner)
-        self.api(200, "home", cookie=member)
+        self.api(201, "home", {"name": "旧宅"}, owner)
+        self.api(409, "home", {}, owner)
+        self.api(404, "home", cookie=member)
+        self.api(401, "home", {}, member, account=first["id"])
+        self.api(201, "home", {"name": "新宅"}, member, account=second["id"])
+        self.assertEqual(self.api(200, "home", cookie=owner)[0]["name"], "旧宅")
+        self.assertEqual(self.api(200, "home", cookie=member)[0]["name"], "新宅")
         run = {"requestId": "run-test", "context": {}}
-        first, _ = self.api(202, "scenes/scene-home/run", run, member)
-        self.assertEqual(self.api(202, "scenes/scene-home/run", run, member)[0]["runId"], first["runId"])
-        self.api(409, "scenes/scene-home/run", run, owner)
+        previous, _ = self.api(202, "scenes/scene-home/run", run, member)
+        self.assertEqual(self.api(202, "scenes/scene-home/run", run, member)[0]["runId"], previous["runId"])
+        other, _ = self.api(202, "scenes/scene-home/run", run, owner)
+        self.assertNotEqual(previous["runId"], other["runId"])
+        self.api(404, "scene-runs/" + previous["runId"], cookie=owner)
         self.api(409, "scenes/scene-home/run", dict(run, context={"confirmedEmpty": True}), member)
         with closing(self.database.connect()) as db:
             self.assertFalse(any(row[0] == member.split("=")[1]
@@ -96,8 +102,9 @@ class AccessTest(unittest.TestCase):
         self.api(204, "auth/logout", {}, member)
         self.api(401, "home", cookie=member)
 
-    def _setup_lamp(self):
-        _, owner = self.api(201, "auth/setup", self.admin)
+    def _setup_lamp(self, *, register=False):
+        _, owner = self.api(201, "auth/register" if register else "auth/setup",
+                            dict(self.admin, username="test-b") if register else self.admin)
         home, _ = self.api(201, "home", {}, owner)
         floor = home["floors"][0]
         layout = {
@@ -111,6 +118,34 @@ class AccessTest(unittest.TestCase):
         }
         self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
         return owner
+
+    def test_overlapping_local_ids_do_not_share_state_events_or_history(self):
+        first = self._setup_lamp()
+        device_id = self.api(200, "devices", cookie=first)[0]["items"][0]["deviceId"]
+        second = self._setup_lamp(register=True)
+        other = self.api(200, "devices", cookie=second)[0]["items"]
+        self.assertEqual(len(other), 1)
+        self.assertNotEqual(other[0]["deviceId"], device_id)
+        self.api(404, "devices/" + device_id, cookie=second)
+        self.api(404, f"simulation/devices/{device_id}/fault", cookie=second)
+        profile = {"name": "书房开关", "capabilities": [
+            {"key": "power", "valueType": "boolean", "writable": True, "defaultValue": False}]}
+        with connect(self.ws, additional_headers={"Cookie": second}) as ws:
+            self.assertEqual(json.loads(ws.recv(timeout=3))["data"]["deviceId"], other[0]["deviceId"])
+            self.api(201, "device-types", profile, first)
+            self.api(201, "simulation/environment", {
+                "roomId": "r", "indoorTemperature": 27, "outdoorTemperature": 30,
+                "humidityPercent": 60, "illuminanceLux": 80, "occupied": True}, first)
+            with self.assertRaises(TimeoutError):
+                ws.recv(timeout=.25)
+            self.api(201, "device-types", profile, second)
+            self.assertEqual(json.loads(ws.recv(timeout=3))["data"]["scope"], "catalog")
+        with closing(self.database.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(DISTINCT owner_id) FROM rooms WHERE id='r'").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM environment_samples").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        readings = self.api(200, "env/latest", cookie=second)[0]["items"]
+        self.assertFalse(any(r.get("indoorTemperature") == 27 for r in readings))
 
     def test_one_shot_failure_is_consumed_only_by_an_executed_command(self):
         owner = self._setup_lamp()

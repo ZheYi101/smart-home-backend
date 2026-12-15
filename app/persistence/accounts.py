@@ -4,7 +4,7 @@ import sqlite3
 from uuid import uuid4
 
 from app.domain.accounts import AccessError, Principal
-from app.persistence.sqlite import SQLiteDatabase
+from app.persistence.sqlite import SQLiteDatabase, install_defaults
 
 
 class SQLiteAccounts:
@@ -23,19 +23,22 @@ class SQLiteAccounts:
             return self._needs_setup(db)
 
     def create(self, username: str, password_hash: str, *, first_admin: bool) -> Principal:
-        role = "admin" if first_admin else "member"
-        principal = Principal(id=uuid4().hex, username=username, role=role)
-        with closing(self._database.connect()) as db, db:
+        principal = Principal(id=uuid4().hex, username=username, role="admin")
+        with closing(self._database.for_owner(principal.id).connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if first_admin and not self._needs_setup(db):
-                raise AccessError("ALREADY_CONFIGURED", "管理员已创建，请登录", 409)
+            needs_setup = self._needs_setup(db)
+            if first_admin and not needs_setup:
+                raise AccessError("ALREADY_CONFIGURED", "已创建首个账号，请登录或注册", 409)
+            if not first_admin and needs_setup:
+                raise AccessError("SETUP_REQUIRED", "请先在本机创建首个账号", 409)
             try:
                 db.execute("""
                     INSERT INTO users (id, username, display_name, role, password_hash)
                     VALUES (?, ?, ?, ?, ?)
-                """, (principal.id, username, username, role, password_hash))
+                """, (principal.id, username, username, principal.role, password_hash))
             except sqlite3.IntegrityError as error:
                 raise AccessError("NAME_IN_USE", "该用户名已被使用", 409) from error
+            install_defaults(db)
         return principal
 
     def credentials(self, username: str) -> tuple[Principal, str] | None:

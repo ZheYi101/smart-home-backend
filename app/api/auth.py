@@ -40,13 +40,16 @@ def require_user(request: Request) -> Principal:
     user = accounts.user(request.cookies.get(COOKIE))
     if user is None:
         raise AccessError("NOT_SIGNED_IN", "登录已失效，请重新登录")
+    expected = request.headers.get("X-Account-Id")
+    if expected is not None and expected != user.id:
+        raise AccessError("ACCOUNT_CHANGED", "当前账号已切换，请重新登录")
     request.state.user = user
     return user
 
 
 def require_admin(user: Principal = Depends(require_user)) -> Principal:
     if user.role != "admin":
-        raise AccessError("ADMIN_REQUIRED", "仅家庭管理员可执行此操作", 403)
+        raise AccessError("ADMIN_REQUIRED", "当前账号没有操作权限", 403)
     return user
 
 
@@ -64,7 +67,7 @@ def build_auth_router(accounts: Accounts) -> APIRouter:
     def me(request: Request, response: Response) -> Principal:
         response.headers["Cache-Control"] = "no-store"
         if accounts.repository.needs_setup():
-            raise AccessError("SETUP_REQUIRED", "请先创建家庭管理员")
+            raise AccessError("SETUP_REQUIRED", "请在本机创建首个账号")
         return require_user(request)
 
     @router.post("/setup", status_code=201)
@@ -78,12 +81,14 @@ def build_auth_router(accounts: Accounts) -> APIRouter:
     def login(data: Credentials, request: Request, response: Response) -> Principal:
         return sign_in(accounts.login(data.username, data.password), request, response)
 
-    @router.post("/members", status_code=201, dependencies=[Depends(require_admin)])
-    def create_member(data: Credentials) -> Principal:
-        return accounts.create(data.username, data.password)
+    @router.post("/register", status_code=201)
+    def register(data: Credentials, request: Request, response: Response) -> Principal:
+        return sign_in(accounts.create(data.username, data.password), request, response)
 
     @router.post("/logout", status_code=204)
     def logout(request: Request, response: Response) -> None:
+        if "X-Account-Id" in request.headers:
+            require_user(request)
         accounts.logout(request.cookies.get(COOKIE))
         response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict",
                                secure=request.url.scheme == "https")
