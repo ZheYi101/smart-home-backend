@@ -90,7 +90,7 @@ VALUES
      'wall', '{}', 'builtin.smart-door', 'builtin.smart-door'),
     ('builtin.window', 'window', '窗户', 'opening', 180, 14, 120, 'window',
      'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 80 60%22%3E%3Crect x=%228%22 y=%2214%22 width=%2264%22 height=%2232%22 fill=%22%23bfdbfe%22 stroke=%22%2364748b%22 stroke-width=%223%22/%3E%3Cpath d=%22M40 14v32M8 30h64%22 stroke=%22%2364748b%22 stroke-width=%222%22/%3E%3C/svg%3E',
-     'wall', '{}', 'builtin.window', NULL),
+     'wall', '{}', 'builtin.window', 'builtin.motorized-window'),
     ('builtin.motorized-window', 'window', '电动窗', 'opening', 180, 14, 120, 'motorized-window',
      'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 80 60%22%3E%3Crect x=%228%22 y=%2214%22 width=%2264%22 height=%2232%22 fill=%22%23dbeafe%22 stroke=%22%232563eb%22 stroke-width=%223%22/%3E%3Cpath d=%22M40 14v32M8 30h64%22 stroke=%22%232563eb%22 stroke-width=%222%22/%3E%3Ccircle cx=%2264%22 cy=%2224%22 r=%224%22 fill=%22%232563eb%22/%3E%3C/svg%3E',
      'wall', '{}', 'builtin.motorized-window', 'builtin.motorized-window');
