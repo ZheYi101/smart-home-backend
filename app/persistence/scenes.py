@@ -11,6 +11,7 @@ from app.domain.scenes import (
     Scene,
     SceneAction,
     SceneConditions,
+    SceneError,
     SceneRun,
     SceneRunStep,
     SceneStepStatus,
@@ -163,6 +164,10 @@ class SQLiteSceneRepository:
     @staticmethod
     def _insert_actions(connection: sqlite3.Connection, scene_id: str, actions: list[SceneAction]) -> None:
         for position, action in enumerate(actions):
+            if not connection.execute(
+                "SELECT 1 FROM own_devices WHERE id = ? AND archived_at IS NULL", (action.device_id,),
+            ).fetchone():
+                raise SceneError("DEVICE_NOT_FOUND", "场景设备已移除，请重新选择", 409, deviceId=action.device_id)
             parameters = dict(action.parameters)
             if action.action_type == "device_command":
                 parameters["value"] = action.value
@@ -193,6 +198,13 @@ class SQLiteSceneRepository:
         }
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            replay = self._run_for_request_with(connection, scene.id, request_id)
+            if replay is not None:
+                return replay, False
+            # 从校验到入队之间，另一个窗口可能已归档楼层或修改场景。
+            current = self._get_scene_with(connection, scene.id)
+            if not current or not current.enabled or current.updated_at != scene.updated_at or current.actions != actions:
+                raise SceneError("SCENE_CHANGED", "场景或设备已变化，请刷新后再执行", 409, sceneId=scene.id)
             try:
                 connection.execute("""
                     INSERT INTO scene_runs

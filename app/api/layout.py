@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from app.api.auth import require_admin
 from app.workspaces import CurrentWorkspace
 from app.application.layout import (
+    ArchiveImpact,
     CreateDeviceType,
     CreateHome,
     CreateItemType,
@@ -17,6 +18,7 @@ from app.application.layout import (
     LayoutError,
     LayoutModel,
     MoveItem,
+    PreviewArchive,
     SaveDeviceType,
     SaveFloor,
     SaveHome,
@@ -60,6 +62,10 @@ def build_layout_router() -> APIRouter:
     @router.post("/home", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
     def create_home(workspace: CurrentWorkspace, request: CreateHome) -> HomeView:
         return workspace.layout.create(request)
+
+    @router.post("/home/archive-preview", dependencies=[Depends(require_admin)])
+    def preview_archive(workspace: CurrentWorkspace, request: PreviewArchive) -> ArchiveImpact:
+        return workspace.layout.preview_archive(request)
 
     @router.put("/home", dependencies=[Depends(require_admin)])
     def save_home(workspace: CurrentWorkspace, request: SaveHome) -> HomeView:

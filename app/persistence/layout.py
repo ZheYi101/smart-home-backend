@@ -6,6 +6,7 @@ from sqlite3 import Connection, Row
 from uuid import uuid4
 
 from app.application.layout import (
+    ArchiveImpact,
     CeilingPosition,
     ConfigSchema,
     check_instance_properties,
@@ -22,11 +23,15 @@ from app.application.layout import (
     LayoutError,
     Point,
     Room,
+    PreviewArchive,
     SnapshotHome,
+    check_revision,
+    require_home,
     Wall,
     WallPosition,
     Window,
 )
+from app.persistence.floor_archive import archive_floors, inspect_archive
 from app.persistence.sqlite import SQLiteDatabase
 
 
@@ -314,11 +319,24 @@ class SQLiteLayoutRepository:
             device_id=device_meta.get(window.id),
         )
 
-    def update(self, change: Callable[[HomeLayout | None], HomeLayout]) -> HomeLayout:
+    def preview_archive(self, request: PreviewArchive) -> ArchiveImpact:
+        with closing(self._database.connect()) as connection, connection:
+            connection.execute("BEGIN")
+            home = require_home(self._read(connection))
+            check_revision(request.revision, home.revision, entity="home")
+            return inspect_archive(connection, home, set(request.removed_floor_ids)).impact
+
+    def update(self, change: Callable[[HomeLayout | None], HomeLayout],
+               *, archive_token: str | None = None) -> HomeLayout:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             previous = self._read(connection)
             updated = change(previous)
+            if previous is not None:
+                removed = {f.id for f in previous.floors} - {f.id for f in updated.floors}
+                if removed:
+                    archive_floors(connection, previous, removed, archive_token,
+                                   datetime.now(UTC).isoformat(timespec="milliseconds"))
             self._save(connection, previous, updated)
             self._end_moved_sessions(connection)
             saved = self._read(connection)
@@ -369,12 +387,15 @@ class SQLiteLayoutRepository:
         active_element_ids: set[str] = set()
 
         for floor in updated.floors:
-            connection.execute("""
+            saved_floor = connection.execute("""
                 INSERT INTO floors (id, home_id, name, revision, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(owner_id, id) DO UPDATE SET home_id=excluded.home_id, name=excluded.name,
                     revision=excluded.revision, updated_at=excluded.updated_at
+                WHERE floors.archived_at IS NULL
             """, (floor.id, updated.id, floor.name, floor.revision, now))
+            if not saved_floor.rowcount:
+                raise LayoutError("FLOOR_ARCHIVED", "已归档的楼层标识不能复用", 409, floorId=floor.id)
 
             for room in floor.rooms:
                 saved_room = connection.execute("""

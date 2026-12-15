@@ -5,7 +5,7 @@ from contextlib import closing
 import json
 import sqlite3
 
-from app.domain.devices import CommandRecord, DeviceSnapshot, HistoryEntry, utc_now
+from app.domain.devices import CommandRecord, DeviceError, DeviceSnapshot, HistoryEntry, utc_now
 from app.persistence.sqlite import SQLiteDatabase
 
 LocationIndex = Callable[[sqlite3.Connection], dict[str, tuple[str, str | None]]]
@@ -175,6 +175,10 @@ class SQLiteDeviceRepository:
     ) -> tuple[CommandRecord, bool]:
         with closing(self._database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            if not connection.execute(
+                "SELECT 1 FROM own_devices WHERE id = ? AND archived_at IS NULL", (device_id,),
+            ).fetchone():
+                raise DeviceError("DEVICE_NOT_FOUND", "设备已移除，请刷新布局", 404, deviceId=device_id)
             try:
                 connection.execute("""
                     INSERT INTO device_commands

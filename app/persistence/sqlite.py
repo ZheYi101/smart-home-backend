@@ -15,6 +15,7 @@ MIGRATIONS = (
     MIGRATION_DIR / "007-layout-json-rebuild.sql",
     MIGRATION_DIR / "008-account-ownership.sql",
     MIGRATION_DIR / "009-photo-templates.sql",
+    MIGRATION_DIR / "010-floor-archive.sql",
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
