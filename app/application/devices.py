@@ -64,8 +64,10 @@ class ManageDevices:
             raise DeviceError("DEVICE_NOT_FOUND", "设备不存在", 404, deviceId=device_id)
         return HistoryView(items=self._repository.history(device_id, from_iso, to_iso, limit))
 
-    async def submit(self, device_id: str, request: CommandRequest) -> CommandSubmit:
-        result = await self._control.submit(device_id, request)
+    async def submit(
+        self, device_id: str, request: CommandRequest, *, actor_id: str | None = None,
+    ) -> CommandSubmit:
+        result = await self._control.submit(device_id, request, actor_id=actor_id)
         if result.created and self._on_manual_command is not None:
             self._on_manual_command(device_id)
         return result
@@ -77,9 +79,15 @@ class ManageDevices:
         self._events.publish("device.state", snapshot.model_dump(by_alias=True))
         return snapshot
 
+    def fault(self, device_id: str) -> dict:
+        self.snapshot(device_id)
+        fail_next, delay_ms = self._adapter.fault(device_id)
+        return {"deviceId": device_id, "failNext": fail_next, "delayMs": delay_ms}
+
     def set_fault(self, device_id: str, fail_next: bool, delay_ms: int) -> dict:
         self.snapshot(device_id)
         self._adapter.set_fault(device_id, fail_next, delay_ms)
+        self._events.publish("simulation.changed", {"deviceId": device_id})
         return {"deviceId": device_id, "failNext": fail_next, "delayMs": delay_ms}
 
     @staticmethod

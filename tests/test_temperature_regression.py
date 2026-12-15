@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from app.application.adaptive import AdaptiveScene
 from app.application.devices import ManageDevices
 from app.application.layout import (
     CreateHome,
@@ -177,6 +178,96 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(record.status, "succeeded")
                     return
                 await asyncio.sleep(.01)
+
+    def move_ac(self) -> None:
+        layouts = ManageLayout(SQLiteLayoutRepository(self.database))
+        floor = layouts.read().floors[0]
+        first = floor.rooms[0].model_copy(update={"vertices": [
+            Point(x_cm=x, y_cm=y) for x, y in [(0, 0), (400, 0), (400, 600), (0, 600)]
+        ]})
+        second = first.model_copy(update={
+            "id": "room-b", "name": "乙室",
+            "vertices": [Point(x_cm=p.x_cm + 400, y_cm=p.y_cm) for p in first.vertices],
+        })
+        ac = floor.items[0].model_copy(update={
+            "room_id": second.id, "position": WallPosition(offset_cm=600, z_cm=220),
+        })
+        layouts.save_floor(floor.id, SaveFloor(
+            revision=floor.revision, home_revision=layouts.read().revision,
+            rooms=[first, second], walls=floor.walls, items=[ac],
+        ))
+
+    def _humid_sample(self):
+        return self.environment.add_sample(
+            "room-test", 28, 33, 80, "summer", "simulation", illuminance_lux=60, occupied=True,
+        )
+
+    async def test_adaptive_dry_mode_and_manual_priority(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("除湿", result[0])
+        state = self.devices.get(self.device_id).values
+        self.assertEqual((state["mode"], state["power"]), ("dry", True))
+        await self._manual_off("override")
+        await self._wait_manual_success("override")
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("手动操作优先", result[0])
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+
+    async def test_adaptive_cannot_replace_active_temperature_strategy(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        await self._start_cooling(30)
+        result = await scene.run(self._humid_sample(), None)
+        self.assertIn("温控会话优先", result[0])
+        self.assertEqual(self.devices.get(self.device_id).values["mode"], "cool")
+
+    async def test_adaptive_stops_on_new_sample_during_ack(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        entered, release = self._pause_device_command("mode", "dry")
+        task = asyncio.create_task(scene.run(self._humid_sample(), None))
+        await asyncio.wait_for(entered.wait(), 3)
+        self.environment.add_sample("room-test", 28, 33, 50, "summer", "simulation", occupied=False)
+        release.set()
+        result = await task
+        self.assertIn("更新的读数", result[0])
+        self.assertNotEqual(self.devices.get(self.device_id).values["mode"], "dry")
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+
+    async def test_move_ends_old_session_and_preserves_binding(self):
+        await self._start_cooling(30)
+        self.move_ac()
+        current = self.manual.snapshot(self.device_id)
+        self.assertEqual(current.room_id, "room-b")
+        self.assertTrue(current.values["power"])
+        self.assertEqual(self.temperature.sessions(), [])
+        self.environment.add_sample("room-test", 19, 36, 75, "summer", "test")
+        await self.temperature.recheck_room("room-test")
+        self.assertEqual(self.manual.snapshot(self.device_id).version, current.version)
+        with self.assertRaises(TemperatureSkip):
+            await self.temperature.start(current, "room-test", "run-test", None)
+        with closing(self.database.connect()) as connection:
+            row = connection.execute("""
+                SELECT ended_at, json_extract(calculation_json, '$.endReason')
+                FROM temperature_sessions WHERE device_id = ?
+            """, (self.device_id,)).fetchone()
+            self.assertIsNotNone(row[0])
+            self.assertIn("移动", row[1])
+
+    async def test_move_cancels_temperature_command_awaiting_confirmation(self):
+        await self._start_cooling(25.5)
+        self.environment.add_sample("room-test", 30, 36, 75, "summer", "test")
+        entered, release = self._pause_device_command("targetTemperature", 26)
+        task = asyncio.create_task(self.temperature.recheck_room("room-test"))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            self.move_ac()
+            release.set()
+            await task
+        state = self.manual.snapshot(self.device_id)
+        self.assertEqual(state.room_id, "room-b")
+        self.assertEqual(state.values["targetTemperature"], 24)
+        self.assertFalse(state.values["power"])
+        self.assertEqual(self.temperature.sessions(), [])
 
     async def test_manual_off_supersedes_reevaluation_waiting_on_target(self) -> None:
         await self._start_cooling(25.5)

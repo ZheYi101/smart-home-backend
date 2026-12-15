@@ -56,7 +56,7 @@ class TemperatureService:
         run_id: str,
         strategy: dict[str, object] | None,
     ) -> dict[str, object]:
-        is_current = self._operation_guard(device.device_id)
+        is_current = self._operation_guard(device.device_id, room_id)
         async with self._operation_lock(device.device_id):
             self._require_current(is_current)
             current = self._devices.get(device.device_id)
@@ -114,6 +114,8 @@ class TemperatureService:
             calculation.target_c,
             calculation.model_dump(by_alias=True),
         )
+        if session is None:
+            raise TemperatureSkip("设备所属房间已经改变，请重新启动温控")
         updated = self._environment.update_session_decision(
             session.id, decision.model_dump(by_alias=True),
         )
@@ -145,7 +147,8 @@ class TemperatureService:
 
     async def _recheck_session(self, session: TemperatureSession) -> dict[str, object] | None:
         # 重查在取得设备操作锁后读取确认状态和最新读数。
-        is_current = self._operation_guard(session.device_id)
+        is_current = self._operation_guard(session.device_id, session.room_id, session.id)
+        self._require_current(is_current)
         device = self._devices.get(session.device_id)
         sample = self._environment.latest_for_room(session.room_id)
         strategy = session.calculation.get("strategy")
@@ -316,9 +319,23 @@ class TemperatureService:
     def _operation_lock(self, device_id: str) -> asyncio.Lock:
         return self._operation_locks.setdefault(device_id, asyncio.Lock())
 
-    def _operation_guard(self, device_id: str) -> Callable[[], bool]:
+    def _operation_guard(
+        self, device_id: str, room_id: str, session_id: str | None = None,
+    ) -> Callable[[], bool]:
         version = self._operation_versions.get(device_id, 0)
-        return lambda: self._operation_versions.get(device_id, 0) == version
+
+        def current() -> bool:
+            if self._operation_versions.get(device_id, 0) != version:
+                return False
+            device = self._devices.get(device_id)
+            if device is None or device.room_id != room_id:
+                return False
+            if session_id is None:
+                return True
+            active = self._environment.active_session_for_device(device_id)
+            return active is not None and active.id == session_id
+
+        return current
 
     def _invalidate_operations(self, device_id: str) -> None:
         self._operation_versions[device_id] = self._operation_versions.get(device_id, 0) + 1

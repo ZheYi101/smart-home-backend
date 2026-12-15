@@ -29,6 +29,9 @@ class SimulatedDeviceAdapter:
             self._fail_next.discard(device_id)
         self._delay_ms[device_id] = delay_ms
 
+    def fault(self, device_id: str) -> tuple[bool, int]:
+        return device_id in self._fail_next, self._delay_ms.get(device_id, 150)
+
     async def execute(
         self,
         device: DeviceSnapshot,
@@ -38,7 +41,7 @@ class SimulatedDeviceAdapter:
         online = self._online.get(device.device_id, device.online)
         if not online:
             raise DeviceOfflineError("设备离线")
-        delay_ms = self._delay_ms.get(device.device_id, 150)
+        _, delay_ms = self.fault(device.device_id)
         if delay_ms > 0:
             await asyncio.sleep(delay_ms / 1000)
         if device.device_id in self._fail_next:

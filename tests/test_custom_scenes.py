@@ -37,9 +37,9 @@ def _point(x: float, y: float) -> Point:
     return Point(x_cm=x, y_cm=y)
 
 
-def place_devices(database: SQLiteDatabase) -> tuple[str, str]:
+def place_devices(database: SQLiteDatabase, floor_count: int = 1) -> tuple[str, str]:
     layouts = ManageLayout(SQLiteLayoutRepository(database))
-    home = layouts.create(CreateHome(name="测试户型", width_cm=800, depth_cm=600, floor_count=1))
+    home = layouts.create(CreateHome(name="测试户型", width_cm=800, depth_cm=600, floor_count=floor_count))
     floor = layouts.floor(home.floors[0].id)
     room = Room(
         id="living",
@@ -97,7 +97,7 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.database = SQLiteDatabase(Path(temporary.name) / "scenes.sqlite3")
         self.database.initialize()
-        self.light_id, _ = place_devices(self.database)
+        self.light_id, _ = place_devices(self.database, floor_count=2)
         self.events = EventBus()
         layout_repository = SQLiteLayoutRepository(self.database)
         self.repository = SQLiteSceneRepository(self.database, layout_repository.item_locations)
@@ -150,6 +150,63 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_id[scene.id].actions, [])
         self.assertEqual(by_id[other.id].actions, [])
         self.assertEqual(self.scenes.run(scene.id, RunScene(request_id="run-empty")).status, "skipped")
+
+    def place_upstairs(self) -> None:
+        layouts = ManageLayout(SQLiteLayoutRepository(self.database))
+        floor = layouts.floors()[1]
+        # 设备、房间名故意不匹配用途，且按名字排序时先遇到卧室灯。
+        rooms, items = [], []
+        for index, room_type in enumerate(("bedroom", "hall", "living")):
+            x = index * 250
+            rooms.append(Room(
+                id=f"upper-{room_type}", room_type=room_type, name=f"空间 {index}",
+                floor_offset_cm=0, ceiling_height_cm=280,
+                vertices=[_point(x, 0), _point(x + 250, 0), _point(x + 250, 600), _point(x, 600)],
+            ))
+            items.append(Item(
+                id=f"lamp-{index}", item_type_id="builtin.lamp", name=f"A{index}",
+                anchor_type="floor", room_id=rooms[-1].id,
+                dimensions=Dimensions(width_cm=30, depth_cm=30, height_cm=140),
+                position=FloorPosition(x_cm=x + 100, y_cm=100, z_cm=70),
+            ))
+        layouts.save_floor(floor.id, SaveFloor(
+            revision=floor.revision, home_revision=floor.home_revision, rooms=rooms, items=items,
+        ))
+
+    async def test_presets_prefer_room_type_then_floor_order(self) -> None:
+        self.place_upstairs()
+        self.assertEqual(self.devices.list()[0].name, "A0")
+        with patch.object(self.devices, "preset_candidates", wraps=self.devices.preset_candidates) as read:
+            presets = {scene.kind: scene.actions for scene in self.scenes.list()}
+            read.assert_called_once()
+        self.assertEqual(
+            [(a.room_id, a.capability, a.value) for a in presets["home"]],
+            [("upper-hall", "power", True), ("living", "power", True),
+             ("living", "brightness", 70), ("living", None, None)],
+        )
+        self.assertEqual(presets["home"][-1].action_type, "dynamic_temperature")
+        self.assertEqual(
+            [(a.room_id, a.action_type) for a in presets["away"]],
+            [("upper-hall", "device_command"), ("living", "device_command"),
+             ("living", "stop_temperature")],
+        )
+        self.assertEqual(
+            [(a.room_id, a.capability, a.value, a.delay_ms) for a in presets["sleep"]],
+            [("upper-hall", "power", False, 0), ("living", "power", False, 0),
+             ("upper-bedroom", "brightness", 20, 0), ("upper-bedroom", "colorTemperature", 2700, 0),
+             ("upper-bedroom", "power", False, 5000)],
+        )
+
+    async def test_existing_actions_stay_bound_after_new_floor_is_furnished(self) -> None:
+        presets = {row.kind: row for row in self.scenes.list()}
+        self.assertEqual(
+            [(a.device_id, a.capability) for a in presets["sleep"].actions],
+            [(self.light_id, key) for key in ("brightness", "colorTemperature", "power")],
+        )
+        self.place_upstairs()
+        with patch.object(self.devices, "preset_candidates") as read:
+            self.assertEqual({row.kind: row for row in self.scenes.list()}, presets)
+            read.assert_not_called()
 
     async def test_preset_defaults_remain_until_explicitly_replaced(self) -> None:
         presets = {row.kind: row for row in self.scenes.list()}
@@ -281,10 +338,10 @@ class LayoutMigrationTest(unittest.TestCase):
             with closing(SQLiteDatabase(backup).connect()) as connection:
                 self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
                 self.assertEqual(connection.execute("SELECT name FROM homes").fetchone()[0], "原户型")
-            self.assertEqual(SCHEMA_VERSION, 7)
+            self.assertGreaterEqual(SCHEMA_VERSION, 8)
             self.assertTrue(database.is_ready())
             with closing(database.connect()) as connection:
-                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
                 home_columns = {
                     row[1] for row in connection.execute("PRAGMA table_info(homes)")
@@ -296,11 +353,13 @@ class LayoutMigrationTest(unittest.TestCase):
                     row[1] for row in connection.execute("PRAGMA table_info(item_types)")
                 }
                 self.assertIn("layout_json", home_columns)
+                self.assertIn("owner_id", home_columns)
+                self.assertNotIn("singleton", home_columns)
                 self.assertNotIn("boundary_json", home_columns)
                 self.assertIn("element_kind", item_columns)
                 self.assertNotIn("floor_id", item_columns)
                 self.assertIn("image_ref", item_type_columns)
-                self.assertEqual(connection.execute("SELECT count(*) FROM item_types").fetchone()[0], 10)
+                self.assertEqual(connection.execute("SELECT count(*) FROM item_types").fetchone()[0], 16)
                 self.assertEqual(connection.execute("SELECT count(*) FROM device_types").fetchone()[0], 5)
                 self.assertEqual(connection.execute("SELECT count(*) FROM devices").fetchone()[0], 0)
                 self.assertEqual(connection.execute("SELECT count(*) FROM homes").fetchone()[0], 0)

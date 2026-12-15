@@ -21,6 +21,7 @@ from app.domain.scenes import (
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.scenes import SQLiteSceneRepository
 from app.policy import temperature as policy
+from app.policy.presets import preset_actions
 
 TERMINAL = {"succeeded", "failed", "timed_out"}
 
@@ -46,69 +47,19 @@ class ManageScenes:
     def list(self) -> list[Scene]:
         scenes = self._scenes.list_scenes()
         result: list[Scene] = []
+        candidates = None
         for scene in scenes:
             if scene.actions or not scene.use_default_actions:
                 result.append(scene)
                 continue
-            actions = self._preset_actions(scene)
+            if candidates is None:
+                candidates = self._devices.preset_candidates()
+            actions = preset_actions(scene.kind, candidates)
             if not actions:
                 result.append(scene)
                 continue
             result.append(self._scenes.seed_preset_actions(scene.id, actions))
         return result
-
-    def _preset_actions(self, scene: Scene) -> list[SceneAction]:
-        """预设动作为空时，按当前设备补齐默认动作，兼容空白数据库。"""
-        devices = self._devices.list()
-        light = next((item for item in devices if item.type_id == "builtin.light"), None)
-        air_conditioner = next(
-            (item for item in devices if item.type_id == "builtin.air_conditioner"), None,
-        )
-        curtain = next((item for item in devices if item.type_id == "builtin.curtain"), None)
-        actions: list[SceneAction] = []
-
-        def add(
-            action_type: str,
-            device: DeviceSnapshot,
-            capability: str | None = None,
-            value: object | None = None,
-            delay_ms: int = 0,
-            parameters: dict[str, object] | None = None,
-        ) -> None:
-            actions.append(SceneAction(
-                position=len(actions),
-                action_type=action_type,
-                device_id=device.device_id,
-                device_name=device.name,
-                room_id=device.room_id,
-                capability=capability,
-                value=value,
-                delay_ms=delay_ms,
-                parameters=parameters or {},
-            ))
-
-        if scene.kind == "home":
-            if light is not None:
-                add("device_command", light, "power", True)
-                add("device_command", light, "brightness", 70)
-            if air_conditioner is not None:
-                add("dynamic_temperature", air_conditioner)
-        elif scene.kind == "away":
-            if light is not None:
-                add("device_command", light, "power", False)
-            if air_conditioner is not None:
-                add(
-                    "stop_temperature", air_conditioner,
-                    parameters={"powerOff": True, "reason": "离家场景结束自动温控"},
-                )
-            if curtain is not None:
-                add("device_command", curtain, "opening", 0, delay_ms=1000)
-        elif scene.kind == "sleep":
-            if light is not None:
-                add("device_command", light, "brightness", 20)
-                add("device_command", light, "colorTemperature", 2700)
-                add("device_command", light, "power", False, delay_ms=5000)
-        return actions
 
     def get(self, scene_id: str) -> Scene:
         scene = self._scenes.get_scene(scene_id)
@@ -140,21 +91,26 @@ class ManageScenes:
             raise SceneError("SCENE_RUN_NOT_FOUND", "场景运行记录不存在", 404, runId=run_id)
         return run
 
-    def run(self, scene_id: str, request: RunScene) -> SceneRunAccepted:
+    def run(
+        self, scene_id: str, request: RunScene, *, actor_id: str = "system-demo",
+    ) -> SceneRunAccepted:
+        def replay(existing: SceneRun) -> SceneRunAccepted:
+            if existing.actor_id != actor_id or existing.context != request.context:
+                raise SceneError("REQUEST_ID_CONFLICT", "请求编号已由其他用户或不同参数使用", 409)
+            return SceneRunAccepted(run_id=existing.id, scene_id=scene_id, status=existing.status)
+
         scene = self.get(scene_id)
         existing = self._scenes.run_for_request(scene_id, request.request_id)
         if existing is not None:
-            return SceneRunAccepted(
-                run_id=existing.id, scene_id=existing.scene_id, status=existing.status,
-            )
+            return replay(existing)
         if not scene.enabled:
             raise SceneError("SCENE_DISABLED", "场景未启用，无法执行", 409, sceneId=scene_id)
 
         run, created = self._scenes.create_run(
-            scene, request.request_id, request.context, scene.actions,
+            scene, request.request_id, request.context, scene.actions, actor_id=actor_id,
         )
         if not created:
-            return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
+            return replay(run)
 
         failure = self._condition_failure(scene, run)
         if failure is not None:

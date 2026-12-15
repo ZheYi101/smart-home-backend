@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterable
 from itertools import combinations
 import json
+import re
 from math import atan2, degrees, hypot, isfinite
 from typing import Annotated, Any, Literal, Protocol
 from uuid import uuid4
@@ -366,7 +367,25 @@ class CreateHome(LayoutModel):
     total_height_cm: PositiveCm | None = None
 
 
+class PreviewArchive(LayoutModel):
+    revision: Revision
+    removed_floor_ids: list[Identifier] = Field(min_length=1, max_length=99)
+
+
+class ArchiveImpact(LayoutModel):
+    token: str
+    floor_names: list[str]
+    room_count: int
+    element_count: int
+    device_count: int
+    session_count: int
+    scene_names: list[str]
+    action_count: int
+
+
 class SaveHome(LayoutModel):
+    removed_floor_ids: list[Identifier] = Field(default_factory=list, max_length=99)
+    archive_token: str | None = Field(default=None, max_length=64)
     name: Name
     revision: Revision
     boundary: Boundary
@@ -406,7 +425,10 @@ class LayoutError(Exception):
 class LayoutRepository(Protocol):
     def read(self) -> HomeLayout | None: ...
 
-    def update(self, change: Callable[[HomeLayout | None], HomeLayout]) -> HomeLayout: ...
+    def preview_archive(self, request: PreviewArchive) -> ArchiveImpact: ...
+
+    def update(self, change: Callable[[HomeLayout | None], HomeLayout],
+               *, archive_token: str | None = None) -> HomeLayout: ...
 
     def item_types(self) -> list[ItemType]: ...
 
@@ -488,8 +510,39 @@ def check_config_schema(schema: ConfigSchema) -> None:
         elif prop.type == "boolean":
             if prop.default is not None and not isinstance(prop.default, bool):
                 raise LayoutError("INVALID_CONFIG_SCHEMA", "布尔默认值必须是 true 或 false", **details)
+        elif prop.type == "color" and prop.default is not None:
+            if not _valid_color(prop.default):
+                raise LayoutError("INVALID_CONFIG_SCHEMA", "颜色默认值须为六位十六进制色值", **details)
         elif prop.default is not None and not isinstance(prop.default, str):
             raise LayoutError("INVALID_CONFIG_SCHEMA", "文本默认值必须是字符串", **details)
+
+
+def _valid_color(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+
+
+def check_instance_properties(schema: ConfigSchema, values: dict, element_id: str) -> None:
+    """实例可省略属性使用模板默认值，显式设置的每个值必须符合模板。"""
+    fields = {prop.key: prop for prop in schema.properties}
+    for key, value in values.items():
+        field = fields.get(key)
+        details = {"elementId": element_id, "key": key}
+        if field is None:
+            raise LayoutError("UNKNOWN_PROPERTY", f"模板中没有属性“{key}”", **details)
+        if field.type == "number":
+            valid = (type(value) in (int, float)
+                     and (field.minimum is None or value >= field.minimum)
+                     and (field.maximum is None or value <= field.maximum))
+        elif field.type == "enum":
+            valid = value in (field.options or [])
+        elif field.type == "boolean":
+            valid = isinstance(value, bool)
+        elif field.type == "color":
+            valid = _valid_color(value)
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise LayoutError("INVALID_PROPERTY", f"“{field.label}”的类型或取值不符合模板", **details)
 
 
 def check_device_capabilities(capabilities: list[DeviceCapability]) -> None:
@@ -996,19 +1049,37 @@ class ManageLayout:
 
         return view(self._repository.update(change))
 
+    def preview_archive(self, request: PreviewArchive) -> ArchiveImpact:
+        require_unique(request.removed_floor_ids, "floor")
+        return self._repository.preview_archive(request)
+
     def save(self, request: SaveHome) -> HomeView:
         def change(current: HomeLayout | None) -> HomeLayout:
             home = require_home(current)
             check_revision(request.revision, home.revision, entity="home")
             require_unique((floor.id for floor in request.floors), "floor")
-            if [floor.id for floor in request.floors[:len(home.floors)]] != [
-                    floor.id for floor in home.floors]:
-                raise LayoutError("INVALID_FLOOR_ORDER", "现有楼层保留原有顺序，新楼层添加在末尾")
+            require_unique(request.removed_floor_ids, "floor")
+            existing = {f.id: f for f in home.floors}
+            omitted = existing.keys() - {f.id for f in request.floors}
+            if omitted != set(request.removed_floor_ids):
+                raise LayoutError("FLOOR_REMOVAL_MISMATCH", "请逐层明确要删除的楼层，重新核对后再保存")
+            if len(omitted) == len(existing):
+                raise LayoutError("LAST_FLOOR", "请至少保留一个已保存的楼层")
+            if omitted:
+                removed = [existing[key] for key in omitted]
+                rooms = {r.id for f in removed for r in f.rooms}
+                elements = {e.id for f in removed for e in (*f.items, *f.doorways, *f.windows)}
+                for draft in request.floors:
+                    if (any(r.id in rooms for r in draft.rooms)
+                            or any(e.id in elements for e in (*draft.items, *draft.doorways, *draft.windows))):
+                        raise LayoutError("ARCHIVE_ID_CONFLICT", "归档楼层中的房间或物品不能同时迁入其他楼层")
+            elif request.archive_token is not None:
+                raise LayoutError("INVALID_ARCHIVE", "未选择要删除的楼层")
 
             default_height = request.default_floor_height_cm
             base_heights: list[float] = []
-            for index, draft in enumerate(request.floors):
-                previous = home.floors[index] if index < len(home.floors) else None
+            for draft in request.floors:
+                previous = existing.get(draft.id)
                 base = draft.height_cm or (previous.height_cm if previous is not None else default_height)
                 base_heights.append(base)
             delta = 0.0
@@ -1022,9 +1093,11 @@ class ManageLayout:
 
             floors: list[FloorLayout] = []
             for index, draft in enumerate(request.floors):
-                previous = home.floors[index] if index < len(home.floors) else None
+                previous = existing.get(draft.id)
                 if previous is not None:
                     check_revision(draft.revision, previous.revision, floorId=previous.id)
+                elif draft.revision not in (None, 0):
+                    raise LayoutError("UNKNOWN_FLOOR", "新楼层不能沿用已保存的版本", 409, floorId=draft.id)
                 height = base_heights[index] + delta
                 if height <= 0:
                     raise LayoutError("INVALID_FLOOR_HEIGHT", "分摊后各层层高必须为正", floorId=draft.id)
@@ -1052,7 +1125,7 @@ class ManageLayout:
                 floors=floors,
             ))
 
-        return view(self._repository.update(change))
+        return view(self._repository.update(change, archive_token=request.archive_token))
 
     def save_floor(self, floor_id: str, request: SaveFloor) -> FloorView:
         contents = {
@@ -1119,7 +1192,10 @@ class ManageLayout:
                     edit: Callable[[FloorLayout], FloorLayout]) -> FloorView:
         def change(current: HomeLayout | None) -> HomeLayout:
             home = require_home(current)
-            check_revision(home_revision, home.revision, entity="home")
+            # 事务内读取的是最新整屋。其他楼层的独立保存不改变本层版本，
+            # 而整屋结构保存会推进全部保留层的版本，防止旧草稿覆盖新轮廓。
+            if home_revision > home.revision:
+                check_revision(home_revision, home.revision, entity="home")
             floor = find_floor(home, floor_id)
             check_revision(revision, floor.revision, floorId=floor_id)
             updated = edit(floor).model_copy(update={"revision": revision + 1})

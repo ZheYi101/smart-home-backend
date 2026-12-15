@@ -94,6 +94,29 @@ class LayoutValidationTest(unittest.TestCase):
             for table in ("items", "devices"):
                 self.assertEqual(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
 
+    def test_instance_fields_and_imports_follow_the_template(self):
+        target = self.save(self.first.id, [self.left])
+        for kind, values, code in [
+            ("sofa", {"material": "不存在"}, "INVALID_PROPERTY"),
+            ("sofa", {"color": "red"}, "INVALID_PROPERTY"),
+            ("dining-table", {"seats": 13}, "INVALID_PROPERTY"),
+            ("dining-table", {"seats": True}, "INVALID_PROPERTY"),
+            ("lamp", {"other": False}, "UNKNOWN_PROPERTY"),
+        ]:
+            with self.subTest(values=values):
+                extra = self.lamp.model_copy(update={
+                    "id": "copy", "item_type_id": f"builtin.{kind}", "properties": values,
+                })
+                with self.assertRaises(LayoutError) as failed:
+                    self.import_to(target, [self.lamp, extra])
+                self.assertEqual(failed.exception.code, code)
+                self.assertEqual(failed.exception.details["elementId"], "copy")
+                self.assertEqual(self.layouts.floor(target.id), target)
+                with self.assertRaises(LayoutError):
+                    self.save(target.id, [self.left], items=[extra])
+        valid = self.lamp.model_copy(update={"properties": {"mount": "台灯"}})
+        self.assertEqual(self.import_to(target, [valid]).items[0].properties, valid.properties)
+
     def test_wall_height_includes_room_floor_offset(self):
         self.left.floor_offset_cm = 10
         self.left.ceiling_height_cm = 270
