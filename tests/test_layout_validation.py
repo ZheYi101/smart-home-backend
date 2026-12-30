@@ -71,6 +71,41 @@ class LayoutValidationTest(unittest.TestCase):
         self.assertEqual(len(devices), 4)
         self.assertEqual(self.layouts.floor(target.id), imported)
 
+    def test_v3_mixed_door_window_device_transfer_is_atomic_and_does_not_clone_ids(self):
+        door = Doorway(id="d", name="门", item_type_id="builtin.smart-door", room_ids=["left", "right"],
+                       wall_id="w", offset_cm=100, width_cm=90, height_cm=210)
+        window = Window(id="win", name="电动窗", item_type_id="builtin.motorized-window", room_id="left",
+                        wall_id="w", offset_cm=400, width_cm=140, height_cm=120, bottom_cm=90)
+        source = self.save(self.first.id, [self.left, self.right], doorways=[door], windows=[window], items=[self.lamp])
+        self.assertEqual(len(self.layouts.export_items(source.id).items), 1)
+        exported = self.layouts.export_items(source.id, True)
+        self.assertEqual(exported.format_version, 3)
+        self.assertTrue(all(entry.device_id is None for entry in exported.items))
+        target = self.save(self.second.id, [room("a", 0, 0, 400, 600), room("b", 400, 0, 800, 600)])
+        entries = [item.model_copy(update={"id": item.id + "-new", "device_id": source.items[0].device_id})
+                   for item in exported.items]
+        entries[1].room_ids = ["a", "b"]
+        entries[2].room_id = "a"
+        entries[2].offset_cm = 100
+
+        def apply():
+            data = {"homeRevision": target.home_revision, "revision": target.revision, "formatVersion": 3,
+                    "items": [entry.model_dump(by_alias=True) for entry in entries]}
+            return self.layouts.import_items(target.id, ImportItems.model_validate(data))
+
+        with self.assertRaises(LayoutError) as error:
+            apply()
+        self.assertEqual(error.exception.code, "OPENING_OVERLAP")
+        self.assertEqual(self.layouts.floor(target.id), target)
+        entries[2].offset_cm = 400
+        imported = apply()
+        old = [source.items[0], source.doorways[0], source.windows[0]]
+        new = [imported.items[0], imported.doorways[0], imported.windows[0]]
+        ids = {element.device_id for element in old + new}
+        self.assertNotIn(None, ids)
+        self.assertEqual(len(ids), 6)
+        self.assertEqual(self.layouts.floor(target.id), imported)
+
     def test_ambiguous_wall_or_missing_wall_cancels_whole_import(self):
         target = self.save(self.second.id, [self.left, self.right])
         for wall_id, code in [("w", "IMPORT_ROOM_UNRESOLVED"), ("missing", "UNKNOWN_WALL")]:

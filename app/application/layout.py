@@ -318,16 +318,16 @@ class MoveItem(LayoutModel):
 
 
 class ExportItems(LayoutModel):
-    format_version: Literal[2]
+    format_version: Literal[2, 3]
     source_floor_id: Identifier
-    items: list[Item]
+    items: list[Item | Doorway | Window]
 
 
 class ImportItems(LayoutModel):
     revision: Revision
     home_revision: Revision
-    format_version: Literal[2]
-    items: Annotated[list[Item], Field(min_length=1)]
+    format_version: Literal[2, 3]
+    items: Annotated[list[Item | Doorway | Window], Field(min_length=1)]
 
 
 class SaveItemType(LayoutModel):
@@ -1162,29 +1162,43 @@ class ManageLayout:
 
         return self._edit_floor(floor_id, request.home_revision, request.revision, move)
 
-    def export_items(self, floor_id: str) -> ExportItems:
+    def export_items(self, floor_id: str, include_openings: bool = False) -> ExportItems:
         floor = self.floor(floor_id)
+        elements = [*floor.items, *floor.doorways, *floor.windows] if include_openings else floor.items
         return ExportItems(
-            format_version=2,
+            format_version=3 if include_openings else 2,
             source_floor_id=floor_id,
-            items=[item.model_copy(update={"device_id": None}) for item in floor.items],
+            items=[item.model_copy(update={"device_id": None}) for item in elements],
         )
 
     def import_items(self, floor_id: str, request: ImportItems) -> FloorView:
+        if request.format_version == 2 and any(not isinstance(item, Item) for item in request.items):
+            raise LayoutError("INVALID_FORMAT", "含门窗的文件须使用第 3 版格式")
         require_unique((item.id for item in request.items), "item")
         for item in request.items:
             if self._repository.element_exists(item.id):
                 raise LayoutError("ITEM_ID_CONFLICT", "导入物品标识已存在", 409, itemId=item.id)
 
         def append(floor: FloorLayout) -> FloorLayout:
-            existing = {item.id for item in floor.items}
+            existing = {item.id for item in [*floor.items, *floor.doorways, *floor.windows]}
             for item in request.items:
                 if item.id in existing:
                     raise LayoutError("ITEM_ID_CONFLICT", "导入物品标识已存在", 409, itemId=item.id)
             rooms = {room.id: boundary_polygon(room.vertices) for room in floor.rooms}
             walls = {wall.id: wall for wall in floor.walls}
-            imported = [_import_item(item, rooms, walls) for item in request.items]
-            return floor.model_copy(update={"items": [*floor.items, *imported]})
+            # 目标墙段和房间由导入预览确认。开口跨度、两侧邻接和重叠统一由 check_layout 校验。
+            # 所有新设备只按目标模板绑定，绝不复用文件提供的设备标识或状态。
+            items = list(floor.items)
+            doorways = list(floor.doorways)
+            windows = list(floor.windows)
+            for item in request.items:
+                if isinstance(item, Item):
+                    items.append(_import_item(item, rooms, walls))
+                elif isinstance(item, Doorway):
+                    doorways.append(item.model_copy(update={"device_id": None}))
+                else:
+                    windows.append(item.model_copy(update={"device_id": None}))
+            return floor.model_copy(update={"items": items, "doorways": doorways, "windows": windows})
 
         return self._edit_floor(floor_id, request.home_revision, request.revision, append)
 
