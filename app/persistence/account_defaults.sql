@@ -24,7 +24,7 @@ VALUES
     ('builtin.smart-door', 'locked', 'boolean', 1, NULL, '{}', 'true'),
     ('builtin.motorized-window', 'opening', 'number', 1, '%', '{"min":0,"max":100}', '0'),
     ('builtin.motorized-window', 'locked', 'boolean', 1, NULL, '{}', 'false'),
-    ('builtin.robot_vacuum', 'power', 'boolean', 1, NULL, '{}', 'false'),
+    ('builtin.robot_vacuum', 'power', 'boolean', 0, NULL, '{}', 'false'),
     ('builtin.robot_vacuum', 'status', 'enum', 0, NULL,
         '{"options":["idle","cleaning","paused","returning","charging","unreachable"]}', '"idle"'),
     ('builtin.robot_vacuum', 'batteryPercent', 'number', 0, '%', '{"min":0,"max":100}', '100');

@@ -2,16 +2,14 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
 
 RobotStatus = Literal["idle", "cleaning", "paused", "returning", "charging", "unreachable"]
 RobotAction = Literal["start", "pause", "resume", "stop", "dock"]
 
 
 class RobotModel(BaseModel):
-    model_config = ConfigDict(alias_generator=lambda name: "".join(
-        part if index == 0 else part.capitalize()
-        for index, part in enumerate(name.split("_"))
-    ), populate_by_name=True)
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
 class GridPoint(RobotModel):

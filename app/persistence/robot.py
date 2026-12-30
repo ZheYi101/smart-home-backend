@@ -2,8 +2,8 @@
 import json
 import sqlite3
 
-from app.domain.robot import GridPoint, RobotState, TrailPoint
 from app.domain.devices import utc_now
+from app.domain.robot import GridPoint, RobotState, TrailPoint
 from app.persistence.sqlite import SQLiteDatabase
 
 ROBOT_QUERY = """

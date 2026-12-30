@@ -4,7 +4,7 @@
 
 主攻 E2 可移动设备，并对已完成的 E1 房间环境联动做回归复查。
 
-- [栅格与路径策略](../../app/policy/robot.py)：25 cm 栅格、14 cm 机身内缩，房间多边形与墙体构成障碍，落地门洞放行；牛耕式逐行扫描 + 四邻域 A* 段间绕行，起点 BFS 连通分量之外计为不可达并给出反馈。算法为纯函数，不依赖数据库与时钟。
+- [栅格与路径策略](../../app/policy/robot.py)：25 cm 栅格、14 cm 机身内缩，房间多边形与墙体构成障碍，落地门洞放行，机器人自身占位不参与障碍；牛耕式逐行扫描 + 四邻域 A* 段间绕行，起点 BFS 连通分量之外计为不可达并给出反馈。算法为纯函数，不依赖数据库与时钟。
 - [机器人用例](../../app/application/robot.py)：`start/pause/resume/stop/dock`，按步长推进位置、朝向、电量与轨迹；低于 15% 自动回充，抵座充电；布局保存后即时重规划。
 - [持久化](../../app/persistence/migrations/013-robot-cleaning.sql)：`robots` 表与 `own_robots` 视图，按账号隔离，同时为旧账号补齐 `builtin.robot_vacuum` 设备类型和 `builtin.robot-vacuum` 模板；设备表仍是实例权威来源。
 - [接口](../../app/api/robot.py)：`GET /api/robots`、`GET /api/robots/{deviceId}`、`POST /api/robots/{deviceId}/plan`、`POST /api/robots/{deviceId}/commands`；实时事件 `robot.state` 经 `/ws/state` 推送。
@@ -19,7 +19,7 @@
 
 ## 验证结果
 
-- `python -m unittest discover -s tests`：71 项通过。新增 [E2 回归](../../tests/test_robot_coverage.py)共 9 项，覆盖门洞绕行、家具避让、封堵不可达、回充路径、启动/暂停/继续/回充、布局变更重规划、离线拒绝、充电座封堵反馈、恢复原工作状态、设备归档后的安全停机与重启恢复；原有 E1 阈值、冲突、接管、温控和迁移回归全部保持通过。
+- `python -m unittest discover -s tests`：73 项通过。新增 [E2 回归](../../tests/test_robot_coverage.py)共 11 项，覆盖门洞绕行、家具避让、封堵不可达、回充路径、启动/暂停/继续/回充、布局变更重规划、离线拒绝、充电座封堵反馈、恢复原工作状态、设备归档后的安全停机、重启恢复、机器人自身占位排除与通用控制只读拒绝；原有 E1 阈值、冲突、接管、温控和迁移回归全部保持通过。
 - 本机高负载全量运行时，既有温控用例 `test_new_reading_reevaluates_the_previous_confirmed_result` 的 5 秒超时曾偶发触发；单独复跑 5/5 通过，该用例不经过机器人代码路径，重跑即可。
 - 端到端 HTTP + WebSocket 冒烟：E1 单次决策输出「50 lx 低于 150 lx，开灯」「湿度 78% 达到 70%，开启除湿」并确认；手动关灯后再次昏暗产生接管保护且灯光未被覆写。E2 规划 188 点路径，启动后位置与轨迹实时推进、电量下降，暂停生效，`robot.state` 事件正常送达。快速连续 9 条命令与 E1 注入、布局保存交错无异常；服务重启后自动恢复清扫并继续推进；v12 旧库升级到 v13 前自动备份，原有设备与历史保留，E2 可直接使用。
 - 前端 `pnpm test` 74 项、`pnpm type-check` 与 `pnpm build` 均通过。

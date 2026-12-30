@@ -13,6 +13,7 @@ from app.application.temperature import TemperatureService
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.devices.simulator import SimulatedDeviceAdapter
+from app.domain.devices import CommandRequest, DeviceError
 from app.domain.robot import RobotError
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
@@ -84,6 +85,18 @@ class RobotCoveragePolicy(unittest.TestCase):
         self.assertGreater(plan.unreachable_cells, 20)
         self.assertIn("不可达", plan.message)
         self.assertTrue(all(point.x_cm < 190 for point in plan.path))
+
+    def test_robot_own_footprint_is_excluded_from_obstacles(self):
+        robot = {
+            "id": "self-robot", "anchor_type": "floor", "position": {"x_cm": 60, "y_cm": 150, "z_cm": 4.5},
+            "dimensions": {"width_cm": 34, "depth_cm": 34, "height_cm": 9}, "rotation_deg": 0,
+        }
+        layout = two_room_layout(blocking_item=robot)
+        blocked_start = build_grid(layout, start=(62.5, 162.5))
+        self.assertNotIn((2, 6), blocked_start.free)
+        ignored_start = build_grid(layout, start=(62.5, 162.5), ignore_item_ids={"self-robot"})
+        self.assertIn((2, 6), ignored_start.free)
+        self.assertGreater(len(ignored_start.free), len(blocked_start.free))
 
     def test_dock_route_and_heading(self):
         grid = build_grid(two_room_layout(), start=(60, 150))
@@ -256,3 +269,20 @@ class RobotServiceIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual((resumed.x_cm, resumed.y_cm), (paused_at.x_cm, paused_at.y_cm))
         finally:
             await reopened.shutdown()
+
+    async def test_robot_capabilities_are_read_only_for_generic_control(self):
+        """设备面板和场景只能看到机器人状态，启停统一走机器人命令接口。"""
+        self.assertFalse(self.devices.capability(self.device_id, "power")["writable"])
+        with self.assertRaises(DeviceError) as caught:
+            await self.control.submit(
+                self.device_id,
+                CommandRequest(request_id="generic-power", capability="power", value=False),
+                source="manual",
+            )
+        self.assertEqual(caught.exception.code, "CAPABILITY_READ_ONLY")
+        # 机器人服务自己的状态同步不受只读能力限制。
+        state = await self.robots.command(self.device_id, "start")
+        self.assertEqual(state.status, "cleaning")
+        snapshot = self.devices.get(self.device_id)
+        self.assertEqual(snapshot.values["status"], "cleaning")
+        self.assertIs(snapshot.values["power"], True)

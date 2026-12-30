@@ -165,7 +165,7 @@ flowchart TB
 
 ### E2 覆盖清扫
 
-扫地机器人通过 `builtin.robot-vacuum` 模板绑定 `builtin.robot_vacuum` 设备类型，空间归属仍由 `homes.layout_json` 推导，运行时状态单独落在 `robots` 表（迁移 013），不污染设备命令历史。
+扫地机器人通过 `builtin.robot-vacuum` 模板绑定 `builtin.robot_vacuum` 设备类型，空间归属仍由 `homes.layout_json` 推导，运行时状态单独落在 `robots` 表（迁移 013），不污染设备命令历史。机器人的 `power`、`status`、`batteryPercent` 能力均为只读，设备面板与场景只展示状态，启停统一经 `/api/robots/{deviceId}/commands`，避免两条写入路径打架。
 
 1. [栅格与覆盖策略](../../app/policy/robot.py)从房间多边形、墙体、落地门洞和地面家具占地构建 25 cm 栅格，按机身半径 14 cm 做安全内缩，门洞开口放行。牛耕式逐行扫描将自由格切成连续段，段间用四邻域 A* 绕行连接；起点 BFS 连通分量之外的格子单独计入不可达，并给出「封堵通路 / 不可达」反馈。
 2. [机器人用例](../../app/application/robot.py)管理每台设备的异步推进：按固定步长沿路径前进，更新朝向、电量与轨迹，电量低于 15% 自动规划回充，抵座后充电；布局保存时在中途重新规划，移动家具或封堵通路会立即体现绕行或不可达。设备离线、电量过低与状态不匹配都在入口拒绝并返回明确错误码。

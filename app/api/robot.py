@@ -15,11 +15,11 @@ async def robot_error(_: Request, error: RobotError) -> JSONResponse:
 def build_robot_router() -> APIRouter:
     router = APIRouter(tags=["可移动设备"])
 
-    @router.get("/robots", dependencies=[Depends(require_admin)])
+    @router.get("/robots")
     def list_robots(workspace: CurrentWorkspace) -> RobotList:
         return workspace.robots.list()
 
-    @router.get("/robots/{deviceId}", dependencies=[Depends(require_admin)])
+    @router.get("/robots/{deviceId}")
     def get_robot(deviceId: str, workspace: CurrentWorkspace) -> RobotState:
         return workspace.robots.get(deviceId)
 

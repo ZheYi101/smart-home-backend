@@ -114,24 +114,29 @@ def _doorway_segments(layout: dict) -> list[tuple[float, float, float, float]]:
 
 def _in_doorway(x: float, y: float, segments: list[tuple[float, float, float, float]], radius: float) -> bool:
     for x1, y1, x2, y2 in segments:
-        distance, t = _segment_distance(x, y, x1, y1, x2, y2)
-        if distance <= radius + 2 and 0 <= t <= 1:
+        dx, dy = x2 - x1, y2 - y1
+        length_sq = dx * dx + dy * dy
+        if length_sq <= 1e-9:
+            continue
+        # 用未截断的投影参数判断是否真正落在门洞开口内，避免墙端附近被误放行。
+        t = ((x - x1) * dx + (y - y1) * dy) / length_sq
+        if t < -1e-6 or t > 1 + 1e-6:
+            continue
+        if math.hypot(x - (x1 + t * dx), y - (y1 + t * dy)) <= radius + 2:
             return True
     return False
 
 
 def _openings_by_wall(layout: dict) -> dict[str, list[tuple[float, float]]]:
+    """只有落地门洞可供机器人通行；窗台下的窗户仍视为障碍。"""
     result: dict[str, list[tuple[float, float]]] = {}
-    for kind in ("doorways", "windows"):
-        for opening in layout.get(kind, []):
-            wall_id = opening.get("wall_id") or opening.get("wallId")
-            if not wall_id:
-                continue
-            offset = float(opening.get("offset_cm", opening.get("offsetCm", 0)))
-            width = float(opening.get("width_cm", opening.get("widthCm", 0)))
-            # 只有落地门洞可供机器人通行；窗台下的窗户仍视为障碍。
-            if kind == "doorways" and float(opening.get("bottom_cm", opening.get("bottomCm", 0))) <= 1:
-                result.setdefault(wall_id, []).append((offset - width / 2, offset + width / 2))
+    for opening in layout.get("doorways", []):
+        wall_id = opening.get("wall_id") or opening.get("wallId")
+        if not wall_id or float(opening.get("bottom_cm", opening.get("bottomCm", 0))) > 1:
+            continue
+        offset = float(opening.get("offset_cm", opening.get("offsetCm", 0)))
+        width = float(opening.get("width_cm", opening.get("widthCm", 0)))
+        result.setdefault(wall_id, []).append((offset - width / 2, offset + width / 2))
     return result
 
 
@@ -142,8 +147,12 @@ def build_grid(
     cell_cm: int = DEFAULT_CELL_CM,
     robot_radius_cm: float = DEFAULT_ROBOT_RADIUS_CM,
     start: tuple[float, float] | None = None,
+    ignore_item_ids: set[str] | None = None,
 ) -> GridMap:
-    """按房间多边形、墙体、门洞与地面家具构建可通行栅格。"""
+    """按房间多边形、墙体、门洞与地面家具构建可通行栅格。
+
+    ignore_item_ids 用于排除机器人自身等会移动的占位物品，避免其初始位置被当成永久障碍。
+    """
     boundary = _polygon(layout.get("boundary") or [])
     rooms = [_polygon(room["vertices"]) for room in layout.get("rooms", []) if room.get("vertices")]
     allowed = rooms or ([boundary] if boundary else [])
@@ -172,8 +181,11 @@ def build_grid(
         wall_id = wall.get("id", "")
         walls.append((x1, y1, x2, y2, length, thickness / 2 + robot_radius_cm, openings.get(wall_id, [])))
 
+    ignored = ignore_item_ids or set()
     obstacles = []
     for item in layout.get("items", []):
+        if item.get("id") in ignored:
+            continue
         if item.get("anchor_type", item.get("anchorType", "floor")) != "floor":
             continue
         anchor = item.get("position") or {}

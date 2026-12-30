@@ -31,7 +31,7 @@ SELECT id, 'builtin.robot_vacuum', '扫地机器人' FROM users;
 
 INSERT OR IGNORE INTO device_capabilities
     (owner_id, device_type_id, capability_key, value_type, writable, unit, constraints_json, default_json)
-SELECT u.id, 'builtin.robot_vacuum', 'power', 'boolean', 1, NULL, '{}', 'false' FROM users u
+SELECT u.id, 'builtin.robot_vacuum', 'power', 'boolean', 0, NULL, '{}', 'false' FROM users u
 UNION ALL
 SELECT u.id, 'builtin.robot_vacuum', 'status', 'enum', 0, NULL,
        '{"options":["idle","cleaning","paused","returning","charging","unreachable"]}', '"idle"' FROM users u

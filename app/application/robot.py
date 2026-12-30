@@ -93,6 +93,7 @@ class ManageRobots:
             floor_id=state.floor_id,
             start=(state.dock_x_cm if state.dock_x_cm is not None else state.x_cm,
                    state.dock_y_cm if state.dock_y_cm is not None else state.y_cm),
+            ignore_item_ids={state.item_id},
         )
 
     def plan(self, device_id: str) -> CoveragePlan:
@@ -178,7 +179,11 @@ class ManageRobots:
         for state in self._robots.list():
             if state.floor_id != floor_id or state.status not in ("cleaning", "paused", "returning"):
                 continue
-            grid = self._grid(state)
+            try:
+                grid = self._grid(state)
+            except RobotError:
+                # 布局保存回调不能因为机器人数据异常阻断正常保存。
+                continue
             if state.status == "returning":
                 route = policy.plan_dock(grid, (state.x_cm, state.y_cm), grid.dock)
                 updated = state.model_copy(update={
