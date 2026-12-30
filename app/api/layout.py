@@ -88,8 +88,8 @@ def build_layout_router() -> APIRouter:
         return workspace.layout.move_item(floorId, itemId, request)
 
     @router.get("/floors/{floorId}/items/export")
-    def export_items(workspace: CurrentWorkspace, floorId: str) -> ExportItems:
-        return workspace.layout.export_items(floorId)
+    def export_items(workspace: CurrentWorkspace, floorId: str, includeOpenings: bool = False) -> ExportItems:
+        return workspace.layout.export_items(floorId, include_openings=includeOpenings)
 
     @router.post("/floors/{floorId}/items/import", dependencies=[Depends(require_admin)])
     def import_items(workspace: CurrentWorkspace, floorId: str, request: ImportItems) -> FloorView:

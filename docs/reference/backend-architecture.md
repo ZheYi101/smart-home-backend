@@ -65,7 +65,7 @@ flowchart TB
 | `GET /api/floors/{floorId}/layout` | 返回 `{id, name, level, elevationCm, heightCm, revision, homeRevision, boundary, rooms, walls, doorways, windows, items}`。`items[].deviceId`、`doorways[].deviceId`、`windows[].deviceId` 为服务端关联结果，设备确认状态由设备接口提供。 |
 | `PUT /api/floors/{floorId}/layout` | 提交 `{revision, homeRevision, rooms, walls, doorways, windows, items}`。全量草稿服务端按稳定 ID 求差并原子保存；版本冲突返回 409，错误码 `REVISION_CONFLICT` 和 `details.currentRevision`。 |
 | `PATCH /api/floors/{floorId}/layout/items/{itemId}` | 三维拖动后提交 `{revision, homeRevision, position, roomId?, wallId?}`。`position` 按 anchor 使用地面 `{xCm, yCm, zCm}`、沿墙 `{offsetCm, zCm}` 或吊顶 `{xCm, yCm, offsetFromCeilingCm}`。沿用同一版本与几何校验，返回更新后的楼层布局。 |
-| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 导出 `{formatVersion:2, sourceFloorId, items}`，不包含设备绑定；物品携带 `anchorType`、`roomId`、`wallId`、`dimensions` 和 `position`。导入 `{revision, homeRevision, formatVersion:2, items}`，校验 ID 冲突、房间、模板、安装方式与几何后整批追加，设备绑定由服务端重建。 |
+| `GET /api/floors/{floorId}/items/export` · `POST /api/floors/{floorId}/items/import` | 默认导出版本 2 的普通物品。带 `?includeOpenings=true` 时导出版本 3 的普通物品、门洞和窗户，使用 `elementKind` 区分。两种格式均携带 `sourceFloorId` 和 `items`。导入提交 `revision`、`homeRevision`、`formatVersion` 和 `items`，整批追加成功后由服务端分配新设备。 |
 | `GET /api/item-types` · `POST /api/item-types` · `PUT /api/item-types/{typeId}` | 读取家具、门洞和窗户模板，用户新增和更新。模板携带 `elementKind`、默认尺寸、`imageRef`、`configSchema`、`defaultAnchorType`、程序化 `renderKey`、可选 `deviceTypeId` 和能力描述。 |
 | `GET /api/device-types` · `POST /api/device-types` · `PUT /api/device-types/{typeId}` | 读取能力元数据，由用户注册或更新设备类型。已有设备使用的能力变更需校验已有值和场景引用。 |
 | `GET /api/devices` | 查询确认快照，可按 `floorId`、`roomId`、`typeId` 筛选。空间归属由 `homes.layout_json` 推导，不读 `items` 空间列；未指定房间的窗户 `roomId` 为 `null`。设备状态包含 `deviceId, itemId, floorId, roomId, typeId, name, online, values, version, updatedAt`。 |
@@ -75,7 +75,10 @@ flowchart TB
 | `GET /api/scenes` | 查看回家、离家、睡眠预设及自定义场景。 |
 | `POST /api/scenes` · `PUT /api/scenes/{sceneId}` | 创建和配置场景，请求包含 `{name, enabled, conditions, actions}`。创建返回 201，类型为 `custom`。名称去除首尾空白后为 1～80 字符。更新省略 `name` 时沿用原名，类型固定。允许保存空动作列表，执行时记录跳过原因。新配置应用于新运行。 |
 | `POST /api/scenes/{sceneId}/run` · `GET /api/scene-runs/{runId}` · `GET /api/scenes/{sceneId}/runs` | 提交 `{requestId}`。需确认家中无人时可带 `{context: {confirmedEmpty: true}}`。返回 202 和 `{runId, sceneId, status}`，重传复用同一 runId。运行详情含步骤、原因与温控依据，列表返回最近运行。 |
-| `GET /api/env/latest` | 按房间返回最近环境样本与其采样时间，包含室内外温度、湿度、来源和数据新鲜度。未采样的房间也会返回，便于演示注入。 |
+| `GET /api/env/latest` | 每间房的最新样本、服务端快照时间 `asOf`、有效规则 `automation`、接管列表 `holds` 和本样本最近一次决策 `lastRun`，包含未采样房间 |
+| `PUT /api/env/rooms/{roomId}/automation` | 提交 `version,enabled,lighting,drying,vacantOff,lightBelowLux,dryAtPercent,manualMinutes`，首次版本为 0。冲突返回 409。光照阈值 1～5000 lx，湿度阈值 40～95% |
+| `POST /api/env/rooms/{roomId}/devices/{deviceId}/resume` | 用正在接管的设备确认版本 `{version}` 主动恢复该设备，版本已变时返回 409 |
+| `GET /api/env/rooms/{roomId}/history?limit=20` | 倒序返回 1～100 条环境采样与各自的规则快照、触发原因和逐设备结果，默认 20 条 |
 | `POST /api/simulation/environment` | 用户提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?, illuminanceLux?, occupied?, adaptive?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
 | `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |
 | `GET /api/vision/providers` | 返回 `[{name,baseUrl,model,requiresKey}]` 供前端配置。服务列表由服务器控制 |
@@ -91,7 +94,7 @@ flowchart TB
 | 模板目录 | 使用 `/api/item-types`，按 `elementKind` 区分普通物品、门洞、窗户，保留 `defaultAnchorType` 和 `renderKey`。 |
 | 保存楼层 | 房间用 `vertices` 和 `ceilingHeightCm`，墙用 `start` 和 `end`。提交完整的五类数组，遗漏的元素会按删除处理。 |
 | 布放物品 | 使用 `itemTypeId`、`roomId`、`anchorType`、`dimensions` 和 `position`。墙挂物品另传 `wallId`，高度以房间地面为基准，计入地面偏移后顶部不能超过墙顶。 |
-| 导入导出 | 使用 `formatVersion: 2`。复制物品先分配未使用的 ID。后端按完整占地重新判断地面和吊顶物品的目标房间。墙挂物品要指定目标层的有效墙 ID。若两侧都有房间，须传目标侧的房间 ID。无法确定唯一房间返回 `422 IMPORT_ROOM_UNRESOLVED`，不写入整批数据。 |
+| 导入导出 | 版本 2 和 3 均可读取。门窗必须用版本 3，校验沿墙位置和相邻房间。复制物品先分配未使用的 ID。后端按完整占地重新判断地面和吊顶物品的目标房间。墙挂物品要指定目标层的有效墙 ID。若两侧都有房间，须传目标侧的房间 ID。无法确定唯一房间返回 `422 IMPORT_ROOM_UNRESOLVED`，不写入整批数据。 |
 | 设备和场景 | 两者按相同的物品 ID 查找房间。门洞使用 `roomIds[0]`，未指定房间的窗户返回 `roomId: null`。房间和元素归档后不可复用 ID。 |
 
 ### 布局 JSON 与稳定 ID
@@ -141,9 +144,19 @@ flowchart TB
 
 ### 房间环境联动
 
-`adaptive` 默认为 false，仅本次写入显式选中才运行环境联动。温控会话仍按原策略复查。有人且低于 150 lx 时开灯，湿度达到 70% 时先确认除湿模式再开空调。无人时关闭房内灯和空调，缺少占用信息时保持现状。适用模板为内置灯与空调。
+房间规则在首次启用前只记录读数。关闭状态下保留旧接口的 `adaptive=true` 单次触发。启用后每次新增读数都会评估，保存规则时只根据最新样本重算。设置保存和主动恢复都校验版本。开启规则不会改变历史样本的时间，也不会为新账号默认开灯。
 
-待确认的手动命令、最近 10 分钟内成功的手动命令和活动温控会话均优先。排队和设备返回后检查采样编号、手动操作与设备归属，过期操作不回写。联动结果和跳过原因随 `decisions` 返回，进程保留最近 256 个联动样本的说明。样本和实际命令落库，日志以 sample ID 关联。
+| 顺序 | 本次决策 |
+| --- | --- |
+| 1 | 校验账号、房间、样本和规则版本。读数超过 30 分钟、设备离线、设备已移房或收到新样本时跳过旧操作。缺少人体读数时 E1 保持原状 |
+| 2 | 待确认的手动命令立即取得优先权。确认成功后，仅该设备暂停 1～120 分钟，默认 10 分钟。到期按最新样本重算，用户可提前恢复。操作失败不产生新的接管时长 |
+| 3 | 明确无人且启用了无人关闭时，取消该房间正在启动和已启用的温控，关闭未被手动接管的灯和空调。无人时即使又暗又潮也不补光、不除湿 |
+| 4 | 有人时灯与空调独立执行。活动的 F5 温控会话优先于除湿。同一台空调先确认除湿模式，再尝试开机。灯亮度为 0 时先恢复到 50% |
+| 5 | 补光默认低于 150 lx 开启，回升至 200 lx 关闭。除湿默认达到 70% 开启，回落至 65% 停止。光照、湿度恢复时仅关闭本房间联动控制的设备。缺哪种传感器就跳过对应动作 |
+
+[纯决策](../../app/policy/adaptive.py)只返回意图和原因。[环境用例](../../app/application/environment.py)协调读数、温控与到期复查，[联动执行器](../../app/application/adaptive.py)逐设备串行、跨设备并行，队列出队和确认时重查条件。指令状态与历史复用现有控制层。每次结果都留在原样本上，包括保持、跳过、失败和取消。首页读 `lastRun`，旧客户端仍可读 `decisions`。重启后首次进入工作区重新安排未到期计时器。未接入物理传感器或独立后台守护进程。
+
+新的手动命令或显式场景可覆盖旧场景在同一设备上尚未执行的步骤。延时睡眠场景只跳过被接管的那盏灯，其他设备继续执行。门窗在入队和取得设备锁后均须校验开合与锁定状态。操作模拟设备前读取最新值，设备回执成功时确认状态、历史、成功命令同事务落库。
 
 移动空调的布局事务会结束旧房间的活动温控会话。控制层和仓储在写回前核对设备所属房间，旧房间的迟到确认无法更新新房间的状态。
 
@@ -158,7 +171,7 @@ WebSocket 路径为 `/ws/state`。前端附带 `?account=<当前账号 ID>` 交�
 | `scene.run` | `runId, sceneId, status, version, steps`，步骤包含序号、状态和说明。 | 按快照版本更新运行进度。结果保留跳过、部分失败和温控计算依据。 |
 | `simulation.changed` | `deviceId` 指定模拟设置发生变化的设备。 | 用户打开演示面板后按编号回读，重新设置和一次故障触发都会通知。 |
 | `workspace.changed` | `scope` 取 `layout`、`catalog` 或 `scenes`。 | 按范围重查布局、目录、设备与场景摘要，保留未提交草稿。 |
-| `env.updated` | 房间环境读数和 `observedAt`。 | 界面按采样时间更新环境值和新鲜度。 |
+| `env.updated` | 含规则、接管、最近决策的房间快照。 | 按样本 ID、快照时间和规则版本过滤迟到的事件与查询结果。 |
 | `temperature.session` | 温控会话 ID、设备、房间、目标温度、计算依据、最近决策和 `status`（`active` 或 `ended`）。 | 更新活动会话列表和滞回说明；`ended` 时移除会话。 |
 
 客户端启动或重连时先订阅并暂存实时事件，再 GET 设备列表和正在查看的运行记录，合并暂存消息。每份快照只覆盖更旧版本。同一个命令进入终态后锁定结果，状态不明时通过 GET 查询。WS 断线期间以 HTTP 快照和状态查询补齐显示。

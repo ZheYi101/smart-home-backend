@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 from threading import Barrier
@@ -111,6 +112,45 @@ class FloorLifecycleTest(unittest.TestCase):
             self.layout.save(self.whole(draft(self.home.floors[0]), FloorDraft(id=self.first.id, name="复用")))
         with self.assertRaisesRegex(LayoutError, "楼层不存在"):
             self.layout.save_floor(self.first.id, change(self.first))
+
+    def test_command_acknowledgement_is_atomic_and_late_replies_are_rejected(self):
+        original = self.devices.get(self.light)
+        self.devices.create_command(self.light, "late", "power", True)
+        self.devices.set_command_status(self.light, "late", "timed_out")
+        with self.assertRaisesRegex(RuntimeError, "取消旧回执"):
+            self.devices.apply_state(self.light, {"power": True}, "late")
+        self.assertEqual(self.devices.get(self.light), original)
+        self.assertEqual(self.devices.command(self.light, "late").status, "timed_out")
+        self.devices.create_command(self.light, "ok", "power", True)
+        self.devices.set_command_status(self.light, "ok", "running")
+        after = self.devices.apply_state(self.light, {"power": True}, "ok")
+        self.assertEqual(after.version, original.version + 1)
+        self.assertEqual(self.devices.command(self.light, "ok").status, "succeeded")
+        self.assertEqual(self.devices.recover_interrupted_commands(), 0)
+        with closing(self.db.connect()) as db:
+            rows = list(db.execute("""SELECT command_request_id FROM own_device_state_history
+                                      WHERE device_id=? AND command_request_id IS NOT NULL""", (self.light,)))
+            self.assertEqual([r[0] for r in rows], ["ok"])
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(list(db.execute("PRAGMA foreign_key_check")), [])
+
+    def test_room_batch_releases_transactions_and_does_not_share_connections_across_accounts(self):
+        other = self.db.for_owner("second")
+        with self.devices.batch():
+            with self.db.session() as reader:
+                reader.execute("BEGIN")
+                self.assertEqual(reader.execute("SELECT current_owner()").fetchone()[0], "system-demo")
+                with other.session() as independent:
+                    self.assertIsNot(reader, independent)
+                    self.assertEqual(independent.execute("SELECT current_owner()").fetchone()[0], "second")
+            with self.devices.batch(), self.db.session() as writer:
+                self.assertIs(reader, writer)
+                self.assertFalse(writer.in_transaction)
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("UPDATE devices SET online=0 WHERE id=?", (self.light,))
+            self.assertTrue(self.devices.get(self.light).online)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            reader.execute("SELECT 1")
 
     def test_queued_commands_active_runs_and_changed_references_abort_without_partial_writes(self):
         before = self.preview()

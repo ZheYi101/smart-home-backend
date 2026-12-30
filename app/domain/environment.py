@@ -1,14 +1,63 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
 Season = Literal["summer", "winter", "transition"]
 TemperatureMode = Literal["cool", "heat"]
+AutomationTrigger = Literal["reading", "once", "settings", "resume", "expired"]
 
 
 class EnvironmentModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class RoomAutomation(EnvironmentModel):
+    """按房间保存。旧房间默认不自动控制任何设备。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(default=0, ge=0)
+    enabled: bool = False
+    lighting: bool = True
+    drying: bool = True
+    vacant_off: bool = True
+    light_below_lux: int = Field(default=150, ge=1, le=5000)
+    dry_at_percent: int = Field(default=70, ge=40, le=95)
+    manual_minutes: int = Field(default=10, ge=1, le=120)
+
+    @model_validator(mode="after")
+    def check_enabled(self) -> "RoomAutomation":
+        if self.enabled and not (self.lighting or self.drying or self.vacant_off):
+            raise ValueError("开启自动联动时请至少选择一项规则")
+        return self
+
+
+class ManualHold(EnvironmentModel):
+    device_id: str
+    device_name: str
+    version: int
+    until: str
+
+
+class ResumeAutomation(EnvironmentModel):
+    version: int = Field(ge=1, strict=True)
+
+
+class AdaptiveDecision(EnvironmentModel):
+    device_id: str | None = None
+    device_name: str = ""
+    outcome: Literal["applied", "kept", "skipped", "manual", "temperature", "failed", "cancelled"]
+    reason: str
+
+    def summary(self) -> str:
+        return f"{self.device_name} · {self.reason}" if self.device_name else self.reason
+
+
+class AutomationRun(EnvironmentModel):
+    at: str
+    trigger: AutomationTrigger
+    settings: RoomAutomation
+    results: list[AdaptiveDecision]
 
 
 class EnvironmentSample(EnvironmentModel):
@@ -25,10 +74,14 @@ class EnvironmentSample(EnvironmentModel):
 
 
 class EnvironmentReading(EnvironmentModel):
+    as_of: str
     sample_id: int | None = None
     illuminance_lux: float | None = None
     occupied: bool | None = None
     decisions: list[str] = Field(default_factory=list)
+    automation: RoomAutomation = Field(default_factory=RoomAutomation)
+    holds: list[ManualHold] = Field(default_factory=list)
+    last_run: AutomationRun | None = None
     room_id: str
     room_name: str
     indoor_temperature: float | None = None
@@ -43,6 +96,14 @@ class EnvironmentReading(EnvironmentModel):
 
 class EnvironmentList(EnvironmentModel):
     items: list[EnvironmentReading]
+
+
+class EnvironmentHistoryEntry(EnvironmentSample):
+    runs: list[AutomationRun] = Field(default_factory=list)
+
+
+class EnvironmentHistory(EnvironmentModel):
+    items: list[EnvironmentHistoryEntry]
 
 
 class InjectEnvironment(EnvironmentModel):
