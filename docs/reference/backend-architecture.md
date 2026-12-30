@@ -81,6 +81,9 @@ flowchart TB
 | `GET /api/env/rooms/{roomId}/history?limit=20` | 倒序返回 1～100 条环境采样与各自的规则快照、触发原因和逐设备结果，默认 20 条 |
 | `POST /api/simulation/environment` | 用户提交 `{roomId, indoorTemperature, outdoorTemperature, humidityPercent, season?, illuminanceLux?, occupied?, adaptive?}`。服务校验室温、湿度范围和房间，按服务器时钟记录样本，通过 `env.updated` 通知前端并触发当前温控会话重新检查启停。`season` 可显式指定夏季、冬季或过渡季，省略时按服务器月份推断。 |
 | `GET /api/temperature/sessions` | 按房间查询活动的自动温控会话，返回本次目标温度、计算依据和最近一次滞回决策。手动接管或离家场景结束会话后不再返回。 |
+| `GET /api/robots` · `GET /api/robots/{deviceId}` | 查询本账号扫地机器人的位置、朝向、电量、工作状态、覆盖率、轨迹与版本。首次发现机器人设备时补建运行时状态。 |
+| `POST /api/robots/{deviceId}/plan` | 按当前楼层布局构建 25 cm 栅格地图，预览牛耕式 + A* 覆盖路径、可达与不可达栅格数及反馈原因，不启动仿真。 |
+| `POST /api/robots/{deviceId}/commands` | 提交 `{action}`，取 `start`、`pause`、`resume`、`stop`、`dock`。离线、电量过低或状态不匹配返回受控错误码。 |
 | `GET /api/vision/providers` | 返回 `[{name,baseUrl,model,requiresKey}]` 供前端配置。服务列表由服务器控制 |
 | `GET/POST /api/vision/local-model` | 查询 `ready`、`downloading`、`progress`、`canPrepare`。仅服务所在电脑可发起模型下载 |
 | `POST /api/vision/recognize` | 已登录用户发送一张图片，返回 `{rooms,skipped}`。识别不创建物品、设备或命令 |
@@ -160,6 +163,15 @@ flowchart TB
 
 移动空调的布局事务会结束旧房间的活动温控会话。控制层和仓储在写回前核对设备所属房间，旧房间的迟到确认无法更新新房间的状态。
 
+### E2 覆盖清扫
+
+扫地机器人通过 `builtin.robot-vacuum` 模板绑定 `builtin.robot_vacuum` 设备类型，空间归属仍由 `homes.layout_json` 推导，运行时状态单独落在 `robots` 表（迁移 013），不污染设备命令历史。
+
+1. [栅格与覆盖策略](../../app/policy/robot.py)从房间多边形、墙体、落地门洞和地面家具占地构建 25 cm 栅格，按机身半径 14 cm 做安全内缩，门洞开口放行。牛耕式逐行扫描将自由格切成连续段，段间用四邻域 A* 绕行连接；起点 BFS 连通分量之外的格子单独计入不可达，并给出「封堵通路 / 不可达」反馈。
+2. [机器人用例](../../app/application/robot.py)管理每台设备的异步推进：按固定步长沿路径前进，更新朝向、电量与轨迹，电量低于 15% 自动规划回充，抵座后充电；布局保存时在中途重新规划，移动家具或封堵通路会立即体现绕行或不可达。设备离线、电量过低与状态不匹配都在入口拒绝并返回明确错误码。
+3. 运行时快照每步持久化并发布 `robot.state`，同步设备能力值时复用控制层的确认状态写回与 `device.state` 广播。工作区初始化时按持久状态恢复未完成的清扫、回充与充电任务；离线设备转为暂停，客户端按版本合并乱序事件。
+4. 异常路径：充电座被封堵时明确反馈不可达而不直线穿墙；暂停与继续保留原工作方向；整屋结构或楼层归档时停止已移除设备的仿真，代际计数阻止旧任务迟到写回覆盖新指令。
+
 ## 实时事件和业务生命周期
 
 WebSocket 路径为 `/ws/state`。前端附带 `?account=<当前账号 ID>` 交叉核对会话。订阅仅进入这个账号的事件总线。消息信封 `{type, data, at}`，时间为 UTC ISO 8601，客户端按对象持久化版本去掉重复或过时快照。
@@ -173,6 +185,7 @@ WebSocket 路径为 `/ws/state`。前端附带 `?account=<当前账号 ID>` 交�
 | `workspace.changed` | `scope` 取 `layout`、`catalog` 或 `scenes`。 | 按范围重查布局、目录、设备与场景摘要，保留未提交草稿。 |
 | `env.updated` | 含规则、接管、最近决策的房间快照。 | 按样本 ID、快照时间和规则版本过滤迟到的事件与查询结果。 |
 | `temperature.session` | 温控会话 ID、设备、房间、目标温度、计算依据、最近决策和 `status`（`active` 或 `ended`）。 | 更新活动会话列表和滞回说明；`ended` 时移除会话。 |
+| `robot.state` | 机器人设备 ID、楼层、坐标、朝向、电量、状态、覆盖率、剩余路径、轨迹和版本。 | 按版本过滤迟到事件；二维平面图实时绘制位置、朝向、轨迹与规划路径，面板同步电量与反馈。 |
 
 客户端启动或重连时先订阅并暂存实时事件，再 GET 设备列表和正在查看的运行记录，合并暂存消息。每份快照只覆盖更旧版本。同一个命令进入终态后锁定结果，状态不明时通过 GET 查询。WS 断线期间以 HTTP 快照和状态查询补齐显示。
 

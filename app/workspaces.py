@@ -10,6 +10,7 @@ from app.application.adaptive import AdaptiveScene
 from app.application.devices import ManageDevices
 from app.application.environment import ManageEnvironment
 from app.application.layout import ManageLayout
+from app.application.robot import ManageRobots
 from app.application.scenes import ManageScenes
 from app.application.temperature import TemperatureService
 from app.control.events import EventBus
@@ -18,6 +19,7 @@ from app.devices.simulator import SimulatedDeviceAdapter
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
 from app.persistence.layout import SQLiteLayoutRepository
+from app.persistence.robot import SQLiteRobotRepository
 from app.persistence.scenes import SQLiteSceneRepository
 from app.persistence.sqlite import SQLiteDatabase
 
@@ -37,6 +39,7 @@ class Workspace:
         self.scenes = ManageScenes(scenes, devices, control, temperature, events)
         adaptive = AdaptiveScene(environment, devices, control)
         self.environment = ManageEnvironment(environment, temperature, events, adaptive, devices)
+        self.robots = ManageRobots(SQLiteRobotRepository(database), devices, layouts, events)
         self.control.on_manual_success = self.environment.manual_confirmed
 
 
@@ -50,6 +53,7 @@ class Workspaces:
         if user.id not in self._active:
             self._active[user.id] = Workspace(self.database.for_owner(user.id))
             self._active[user.id].environment.restore_timers()
+            self._active[user.id].robots.restore_tasks()
         return self._active[user.id]
 
     def recover(self) -> None:
@@ -68,6 +72,7 @@ class Workspaces:
             await workspace.environment.shutdown()
             await workspace.scenes.shutdown()
             await workspace.temperature.shutdown()
+            await workspace.robots.shutdown()
             await workspace.control.shutdown()
         self._active.clear()
 

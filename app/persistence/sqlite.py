@@ -20,6 +20,7 @@ MIGRATIONS = (
     MIGRATION_DIR / "010-floor-archive.sql",
     MIGRATION_DIR / "011-command-history.sql",
     MIGRATION_DIR / "012-room-automation.sql",
+    MIGRATION_DIR / "013-robot-cleaning.sql",
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 

@@ -1,12 +1,13 @@
 -- 账号注册时复制独立的可编辑模板和预设，不从其他用户的表中复制。
-INSERT INTO device_types (id, name) VALUES
+INSERT OR IGNORE INTO device_types (id, name) VALUES
     ('builtin.light', '基础灯具'),
     ('builtin.air_conditioner', '空调'),
     ('builtin.curtain', '窗帘'),
     ('builtin.smart-door', '智能门'),
-    ('builtin.motorized-window', '电动窗');
+    ('builtin.motorized-window', '电动窗'),
+    ('builtin.robot_vacuum', '扫地机器人');
 
-INSERT INTO device_capabilities
+INSERT OR IGNORE INTO device_capabilities
     (device_type_id, capability_key, value_type, writable, unit, constraints_json, default_json)
 VALUES
     ('builtin.light', 'power', 'boolean', 1, NULL, '{}', 'false'),
@@ -22,9 +23,13 @@ VALUES
     ('builtin.smart-door', 'open', 'boolean', 1, NULL, '{}', 'false'),
     ('builtin.smart-door', 'locked', 'boolean', 1, NULL, '{}', 'true'),
     ('builtin.motorized-window', 'opening', 'number', 1, '%', '{"min":0,"max":100}', '0'),
-    ('builtin.motorized-window', 'locked', 'boolean', 1, NULL, '{}', 'false');
+    ('builtin.motorized-window', 'locked', 'boolean', 1, NULL, '{}', 'false'),
+    ('builtin.robot_vacuum', 'power', 'boolean', 1, NULL, '{}', 'false'),
+    ('builtin.robot_vacuum', 'status', 'enum', 0, NULL,
+        '{"options":["idle","cleaning","paused","returning","charging","unreachable"]}', '"idle"'),
+    ('builtin.robot_vacuum', 'batteryPercent', 'number', 0, '%', '{"min":0,"max":100}', '100');
 
-INSERT INTO item_types
+INSERT OR IGNORE INTO item_types
     (id, element_kind, name, category, width_cm, depth_cm, height_cm, icon_ref, image_ref,
      default_anchor_type, config_schema_json, render_key, device_type_id)
 VALUES
@@ -93,7 +98,10 @@ VALUES
      'wall', '{}', 'builtin.window', NULL),
     ('builtin.motorized-window', 'window', '电动窗', 'opening', 180, 14, 120, 'motorized-window',
      'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 80 60%22%3E%3Crect x=%228%22 y=%2214%22 width=%2264%22 height=%2232%22 fill=%22%23dbeafe%22 stroke=%22%232563eb%22 stroke-width=%223%22/%3E%3Cpath d=%22M40 14v32M8 30h64%22 stroke=%22%232563eb%22 stroke-width=%222%22/%3E%3Ccircle cx=%2264%22 cy=%2224%22 r=%224%22 fill=%22%232563eb%22/%3E%3C/svg%3E',
-     'wall', '{}', 'builtin.motorized-window', 'builtin.motorized-window');
+     'wall', '{}', 'builtin.motorized-window', 'builtin.motorized-window'),
+    ('builtin.robot-vacuum', 'item', '扫地机器人', 'appliance', 34, 34, 9, 'robot-vacuum',
+     'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2080%2060%22%3E%3Ccircle%20cx%3D%2240%22%20cy%3D%2230%22%20r%3D%2224%22%20fill%3D%22%235b7287%22%20stroke%3D%22%23334155%22%20stroke-width%3D%224%22%2F%3E%3Ccircle%20cx%3D%2240%22%20cy%3D%2230%22%20r%3D%2214%22%20fill%3D%22%23cbd5e1%22%2F%3E%3Cpath%20d%3D%22M40%2016v10%22%20stroke%3D%22%23a74424%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%2F%3E%3C%2Fsvg%3E',
+     'floor', '{}', 'builtin.robot-vacuum', 'builtin.robot_vacuum');
 
 INSERT INTO scenes (id, kind, name, enabled, conditions_json, updated_at, use_default_actions) VALUES
     ('scene-home', 'home', '回家', 1,
