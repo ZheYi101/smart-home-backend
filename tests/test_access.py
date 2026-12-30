@@ -119,6 +119,65 @@ class AccessTest(unittest.TestCase):
         self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
         return owner
 
+    def _setup_window(self):
+        _, owner = self.api(201, "auth/setup", self.admin)
+        home, _ = self.api(201, "home", {}, owner)
+        floor = home["floors"][0]
+        layout = {
+            "revision": floor["revision"], "homeRevision": home["revision"],
+            "rooms": [{"id": "r", "name": "主卧", "vertices": floor["boundary"],
+                       "floorOffsetCm": 0, "ceilingHeightCm": 280}],
+            "walls": [{"id": "w", "start": {"xCm": 0, "yCm": 600},
+                       "end": {"xCm": 800, "yCm": 600}, "thicknessCm": 12, "heightCm": 280}],
+            "windows": [{"id": "win", "itemTypeId": "builtin.motorized-window", "name": "窗",
+                         "wallId": "w", "roomId": "r", "offsetCm": 200, "widthCm": 100,
+                         "bottomCm": 90, "heightCm": 120}],
+        }
+        self.api(200, f"floors/{floor['id']}/layout", layout, owner, "PUT")
+        device_id = self.api(200, "devices", cookie=owner)[0]["items"][0]["deviceId"]
+        return owner, device_id
+
+    def test_mutually_exclusive_window_commands_recheck_after_queue(self):
+        owner, device_id = self._setup_window()
+        endpoint = f"devices/{device_id}/commands"
+        self.api(200, f"simulation/devices/{device_id}/fault", {"delayMs": 600}, owner)
+        for key, value in (("opening", 55), ("locked", True)):
+            self.api(202, endpoint, {"requestId": key, "capability": key, "value": value}, owner)
+        for _ in range(160):
+            lock = self.api(200, f"{endpoint}/locked", cookie=owner)[0]
+            if lock["status"] not in ("pending", "running"):
+                break
+            time.sleep(.02)
+        device = self.api(200, f"devices/{device_id}", cookie=owner)[0]
+        self.assertEqual(device["values"], {"opening": 55, "locked": False})
+        self.assertEqual(lock["status"], "failed")
+        self.assertIn("关闭", lock["reason"])
+
+    def test_window_lock_requires_closed_and_unlocked(self):
+        owner, device_id = self._setup_window()
+        endpoint = f"devices/{device_id}/commands"
+
+        def command(capability, value, status=202):
+            key = f"{capability}-{time.time_ns()}"
+            body, _ = self.api(status, endpoint,
+                               {"requestId": key, "capability": capability, "value": value}, owner)
+            if status != 202:
+                return body
+            for _ in range(100):
+                current = self.api(200, f"{endpoint}/{key}", cookie=owner)[0]
+                if current["status"] not in ("pending", "running"):
+                    self.assertEqual(current["status"], "succeeded", current)
+                    return current
+                time.sleep(.02)
+            self.fail("命令未在预期时间内完成")
+
+        command("opening", 0)
+        command("locked", True)
+        self.assertEqual(command("opening", 50, 409)["code"], "DEVICE_LOCKED")
+        command("locked", False)
+        command("opening", 50)
+        self.assertEqual(command("locked", True, 409)["code"], "DEVICE_MUST_BE_CLOSED")
+
     def test_overlapping_local_ids_do_not_share_state_events_or_history(self):
         first = self._setup_lamp()
         device_id = self.api(200, "devices", cookie=first)[0]["items"][0]["deviceId"]
@@ -170,6 +229,102 @@ class AccessTest(unittest.TestCase):
             self.assertEqual(current["status"], status)
             self.assertEqual(self.api(200, endpoint, cookie=owner)[0],
                              {"deviceId": device_id, "failNext": False, "delayMs": 20})
+
+    def test_room_automation_is_opt_in_versioned_and_private(self):
+        owner = self._setup_lamp()
+        second = self._setup_lamp(register=True)
+        path = "env/rooms/r/automation"
+        history = "env/rooms/r/history"
+        sample = {"roomId": "r", "indoorTemperature": 26, "outdoorTemperature": 30,
+                  "humidityPercent": 55, "illuminanceLux": 160, "occupied": True}
+        first = self.api(201, "simulation/environment", sample, owner)[0]
+        self.assertFalse(first["automation"]["enabled"])
+        self.assertEqual(first["decisions"], [])
+        self.api(404, "env/rooms/ghost/history", cookie=owner)
+        self.api(422, history + "?limit=101", cookie=owner)
+        for bad in ({"manualMinutes": 0}, {"dryAtPercent": 100}, {"enabled": "true"},
+                    {"lightBelowLux": 0}, {"ownerId": "other"},
+                    {"enabled": True, "drying": False, "lighting": False, "vacantOff": False}):
+            self.api(422, path, bad, owner, "PUT")
+        rules = dict(first["automation"], enabled=True, lightBelowLux=180)
+        current = self.api(200, path, rules, owner, "PUT")[0]
+        self.assertEqual(current["sampleId"], first["sampleId"])
+        self.assertEqual(current["observedAt"], first["observedAt"])
+        self.assertEqual(current["automation"]["version"], 1)
+        self.assertEqual(current["lastRun"]["results"][0]["outcome"], "applied")
+        self.api(409, path, rules, owner, "PUT")
+        self.assertFalse(self.api(200, "env/latest", cookie=second)[0]["items"][0]["automation"]["enabled"])
+        self.assertEqual(self.api(200, history, cookie=second)[0]["items"], [])
+        for light, expected in [(180, True), (229, True), (230, False), (180, False), (179, True)]:
+            self.api(201, "simulation/environment", dict(sample, illuminanceLux=light), owner)
+            lamp = self.api(200, "devices", cookie=owner)[0]["items"][0]
+            self.assertEqual(lamp["values"]["power"], expected)
+        entries = self.api(200, history, cookie=owner)[0]["items"]
+        self.assertEqual(len(entries), 6)
+        self.assertEqual(entries[-1]["runs"][0]["trigger"], "settings")
+        self.assertEqual(entries[0]["runs"][0]["settings"]["lightBelowLux"], 180)
+        self.assertEqual(self.api(200, history + "?limit=1", cookie=owner)[0]["items"], entries[:1])
+        self.api(200, path, dict(current["automation"], enabled=False), owner, "PUT")
+        self.api(201, "simulation/environment", dict(sample, occupied=False), owner)
+        self.assertTrue(self.api(200, "devices", cookie=owner)[0]["items"][0]["values"]["power"])
+
+    def test_manual_hold_requires_confirmed_version_and_only_releases_own_device(self):
+        owner = self._setup_lamp()
+        other = self._setup_lamp(register=True)
+        path = "env/rooms/r/automation"
+        self.api(200, path, {"enabled": True, "manualMinutes": 1}, owner, "PUT")
+        self.api(200, path, {"enabled": True}, other, "PUT")
+        lamp = self.api(200, "devices", cookie=owner)[0]["items"][0]["deviceId"]
+        resume = f"env/rooms/r/devices/{lamp}/resume"
+        sample = {"roomId": "r", "indoorTemperature": 26, "outdoorTemperature": 30,
+                  "humidityPercent": 55, "illuminanceLux": 20, "occupied": True}
+        self.api(201, "simulation/environment", sample, owner)
+
+        def off(key):
+            endpoint = f"devices/{lamp}/commands"
+            self.api(202, endpoint, {"requestId": key, "capability": "power", "value": False}, owner)
+            for _ in range(80):
+                if self.api(200, endpoint + "/" + key, cookie=owner)[0]["status"] == "succeeded":
+                    return self.api(200, "env/latest", cookie=owner)[0]["items"][0]["holds"][0]
+                time.sleep(.02)
+            self.fail("手动关灯未确认")
+
+        hold = off("first")
+        blocked = self.api(201, "simulation/environment", sample, owner)[0]
+        self.assertEqual(blocked["lastRun"]["results"][0]["outcome"], "manual")
+        self.assertFalse(self.api(200, "devices", cookie=owner)[0]["items"][0]["values"]["power"])
+        newer = off("second")
+        self.api(409, resume, {"version": hold["version"]}, owner)
+        self.api(409, resume, {"version": newer["version"]}, other)
+        released = self.api(200, resume, {"version": newer["version"]}, owner)[0]
+        self.assertEqual(released["holds"], [])
+        self.assertEqual(released["lastRun"]["trigger"], "resume")
+        self.assertEqual(released["lastRun"]["results"][0]["outcome"], "applied")
+        self.assertTrue(self.api(200, "devices", cookie=owner)[0]["items"][0]["values"]["power"])
+        self.api(409, resume, {"version": newer["version"]}, owner)
+        self.assertEqual(len(self.api(200, "env/rooms/r/history", cookie=owner)[0]["items"][0]["runs"]), 2)
+
+    def test_light_keeps_user_state_when_readings_missing_or_device_offline(self):
+        owner = self._setup_lamp()
+        lamp = self.api(200, "devices", cookie=owner)[0]["items"][0]["deviceId"]
+        self.api(200, "env/rooms/r/automation", {"enabled": True}, owner, "PUT")
+        sample = {"roomId": "r", "indoorTemperature": 26, "outdoorTemperature": 30,
+                  "humidityPercent": 55, "illuminanceLux": 20, "occupied": True}
+
+        def run(**changes):
+            response = self.api(201, "simulation/environment", dict(sample, **changes), owner)[0]
+            return response["lastRun"]["results"][0]
+
+        self.assertEqual(run(occupied=None)["outcome"], "kept")
+        self.assertEqual(run(illuminanceLux=None)["outcome"], "kept")
+        self.api(200, f"simulation/devices/{lamp}/fault", {"delayMs": 0, "failNext": True}, owner)
+        self.assertEqual(run()["outcome"], "failed")
+        self.assertEqual(run()["outcome"], "applied")
+        self.assertEqual(run()["outcome"], "kept")
+        self.api(200, f"simulation/devices/{lamp}/online", {"online": False}, owner)
+        self.assertEqual(run(occupied=False)["outcome"], "skipped")
+        self.api(200, f"simulation/devices/{lamp}/online", {"online": True}, owner)
+        self.assertEqual(run(occupied=False)["outcome"], "applied")
 
     def test_simulation_opt_in_and_lighting_rules(self):
         owner = self._setup_lamp()

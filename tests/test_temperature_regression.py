@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 
 from app.application.adaptive import AdaptiveScene
+from app.application.environment import ManageEnvironment
+from app.domain.environment import InjectEnvironment, RoomAutomation
+from app.workspaces import Workspace
 from app.application.devices import ManageDevices
 from app.application.layout import (
     CreateHome,
@@ -201,6 +204,105 @@ class TemperatureSessionRegressionTest(unittest.IsolatedAsyncioTestCase):
         return self.environment.add_sample(
             "room-test", 28, 33, 80, "summer", "simulation", illuminance_lux=60, occupied=True,
         )
+
+    async def _manager(self):
+        scene = AdaptiveScene(self.environment, self.devices, self.control)
+        manager = ManageEnvironment(self.environment, self.temperature, self.events, scene, self.devices)
+        self.addAsyncCleanup(manager.shutdown)
+        self.control.on_manual_success = manager.manual_confirmed
+        await manager.configure("room-test", RoomAutomation(enabled=True, manual_minutes=1), "system-demo")
+        return manager
+
+    @staticmethod
+    def _sample(humidity=80, occupied=True):
+        return InjectEnvironment(room_id="room-test", indoor_temperature=30, outdoor_temperature=35,
+                                 humidity_percent=humidity, illuminance_lux=100, occupied=occupied,
+                                 season="summer")
+
+    async def test_high_humidity_yields_to_cooling_but_vacancy_ends_it(self):
+        manager = await self._manager()
+        await self._start_cooling(30)
+        humid = await manager.inject(self._sample())
+        self.assertEqual(humid.last_run.results[0].outcome, "temperature")
+        self.assertEqual(self.devices.get(self.device_id).values["mode"], "cool")
+        vacant = await manager.inject(self._sample(90, False))
+        self.assertIn("无人", vacant.decisions[0])
+        self.assertEqual(self.temperature.sessions(), [])
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+        with self.assertRaisesRegex(TemperatureSkip, "无人"):
+            await self.temperature.start(self.devices.get(self.device_id), "room-test", "run-test", None)
+
+    async def test_vacancy_cancels_inflight_thermostat_start(self):
+        manager = await self._manager()
+        entered, release = self._pause_device_command("power", True)
+        task = asyncio.create_task(self._start_cooling(32))
+        await asyncio.wait_for(entered.wait(), 3)
+        try:
+            await manager.inject(self._sample(85, False))
+        finally:
+            release.set()
+        with self.assertRaises(TemperatureSkip):
+            await task
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+        self.assertFalse(self.temperature.sessions())
+
+    async def test_dry_hysteresis_and_stale_reading_after_settings_change(self):
+        manager = await self._manager()
+        for humidity, power in [(70, True), (69, True), (66, True), (65, False), (69, False)]:
+            await manager.inject(self._sample(humidity))
+            self.assertEqual(self.devices.get(self.device_id).values["power"], power)
+        with closing(self.database.connect()) as db, db:
+            db.execute("UPDATE environment_samples SET observed_at='2020-01-01T01:00:00.000Z'")
+        changed = await manager.configure(
+            "room-test", RoomAutomation(version=1, enabled=True, dry_at_percent=55), "system-demo",
+        )
+        self.assertTrue(changed.stale)
+        self.assertIn("等待新读数", changed.decisions[0])
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+        self.assertEqual(len(manager.history("room-test", 20).items), 5)
+
+    async def test_settings_change_while_waiting_drops_old_confirmation(self):
+        manager = await self._manager()
+        entered, release = self._pause_device_command("mode", "dry")
+        task = asyncio.create_task(manager.inject(self._sample()))
+        await asyncio.wait_for(entered.wait(), 3)
+        await manager.configure("room-test", RoomAutomation(version=1, enabled=False), "system-demo")
+        release.set()
+        final = await task
+        self.assertFalse(final.automation.enabled)
+        self.assertEqual(final.last_run.results[0].outcome, "cancelled")
+        self.assertNotEqual(self.devices.get(self.device_id).values["mode"], "dry")
+        self.assertFalse(self.devices.get(self.device_id).values["power"])
+
+    async def test_restart_rearms_manual_hold_and_expires_without_another_reading(self):
+        manager = await self._manager()
+        sample = await manager.inject(self._sample())
+        await self._manual_off("pause")
+        await self._wait_manual_success("pause")
+        self.assertEqual(len(manager.latest()[0].holds), 1)
+        await manager.shutdown()
+        # 让手动接管只剩 1 秒，走一遍真实重启恢复和计时回调。
+        with closing(self.database.connect()) as db, db:
+            db.execute("""UPDATE device_commands SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-59 seconds')
+                          WHERE request_id='pause'""")
+        fresh = Workspace(self.database)
+        self.addAsyncCleanup(fresh.control.shutdown)
+        self.addAsyncCleanup(fresh.environment.shutdown)
+        fresh.environment.restore_timers()
+        restored = fresh.environment.latest()[0]
+        self.assertEqual(restored.last_run.trigger, "reading")
+        self.assertEqual(len(restored.holds), 1)
+        with self.assertRaisesRegex(TemperatureSkip, "手动接管"):
+            await fresh.temperature.start(self.devices.get(self.device_id), "room-test", "run-test", None)
+        async with asyncio.timeout(5):
+            while fresh.environment.latest()[0].last_run.trigger != "expired":
+                await asyncio.sleep(.05)
+        current = fresh.environment.latest()[0]
+        self.assertEqual(current.holds, [])
+        self.assertEqual(current.sample_id, sample.sample_id)
+        self.assertTrue(self.devices.get(self.device_id).values["power"])
+        self.assertEqual([r.trigger for r in fresh.environment.history("room-test", 1).items[0].runs],
+                         ["reading", "expired"])
 
     async def test_adaptive_dry_mode_and_manual_priority(self):
         scene = AdaptiveScene(self.environment, self.devices, self.control)

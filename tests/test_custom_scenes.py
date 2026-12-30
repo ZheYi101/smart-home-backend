@@ -102,12 +102,31 @@ class CustomSceneTest(unittest.IsolatedAsyncioTestCase):
         layout_repository = SQLiteLayoutRepository(self.database)
         self.repository = SQLiteSceneRepository(self.database, layout_repository.item_locations)
         self.devices = SQLiteDeviceRepository(self.database, layout_repository.item_locations)
-        control = DeviceControlService(self.devices, SimulatedDeviceAdapter(), self.events)
+        self.control = control = DeviceControlService(self.devices, SimulatedDeviceAdapter(), self.events)
         self.addAsyncCleanup(control.shutdown)
         temperature = TemperatureService(
             SQLiteEnvironmentRepository(self.database), self.devices, control, self.events,
         )
         self.scenes = ManageScenes(self.repository, self.devices, control, temperature, self.events)
+
+    async def test_manual_adjustment_wins_over_pending_sleep_step(self):
+        from app.domain.devices import CommandRequest
+
+        scene = self.scenes.create(CreateScene(name="延时熄灯", enabled=True, actions=[
+            SceneActionInput(action_type="device_command", device_id=self.light_id, capability="power",
+                             value=False, delay_ms=600),
+        ]))
+        run = self.scenes.run(scene.id, RunScene(request_id="sleep"))
+        await self.control.submit(self.light_id, CommandRequest(request_id="keep-on", capability="power", value=True))
+        async with asyncio.timeout(4):
+            while self.scenes.get_run(run.run_id).status in ("running", "pending") or (
+                self.devices.command(self.light_id, "keep-on").status != "succeeded"
+            ):
+                await asyncio.sleep(.05)
+        outcome = self.scenes.get_run(run.run_id)
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("接管", outcome.steps[0].reason)
+        self.assertTrue(self.devices.get(self.light_id).values["power"])
 
     async def test_create_reorder_rename_and_run_custom_scene(self) -> None:
         power = SceneActionInput(
