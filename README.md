@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已接入 SQLite 和布局 JSON 接口。`homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门洞、窗户和物品位置的唯一持久化来源；房间、物品、门窗的名称和模板等身份信息保存在关系表，`items.element_kind` 区分普通物品、门洞和窗户。物品支持地面、墙面、吊顶三种安装方式，家具和门窗模板由 `item_types` 管理，含默认尺寸、安装方式、程序化渲染键和示意图。可控元素保存时自动绑定设备；配置 `device_type_id` 的智能门和电动窗同样走设备命令与确认状态流程。设备支持命令下发、确认状态、状态历史和 `/ws/state` 实时推送，内置模拟器可切换在线/离线并注入失败或延迟。场景模块提供回家、离家、睡眠预设、逐步运行记录和环境读数注入；动态温控按季节、室内外温度和湿度计算目标温度，并以 1°C 滞回控制空调，支持手动接管与离家结束会话。业务接口和实时连接按账号隔离。场景页还可按一次模拟采样触发低照开灯、高湿除湿或无人关闭。
+已接入 SQLite 和布局 JSON 接口。`homes.layout_json` 是楼层边界、楼层几何、房间轮廓、墙体、门洞、窗户和物品位置的唯一持久化来源；房间、物品、门窗的名称和模板等身份信息保存在关系表，`items.element_kind` 区分普通物品、门洞和窗户。物品支持地面、墙面、吊顶三种安装方式，家具和门窗模板由 `item_types` 管理，含默认尺寸、安装方式、程序化渲染键和示意图。可控元素保存时自动绑定设备；配置 `device_type_id` 的智能门和电动窗同样走设备命令与确认状态流程。设备支持命令下发、确认状态、状态历史和 `/ws/state` 实时推送，内置模拟器可切换在线/离线并注入失败或延迟。场景模块提供回家、离家、睡眠预设、逐步运行记录和环境读数注入；动态温控按季节、室内外温度和湿度计算目标温度，并以 1°C 滞回控制空调，支持手动接管与离家结束会话。业务接口和实时连接按账号隔离。首页与场景页共用房间规则。可开启自动补光、除湿和无人关闭，查看每次决策，逐台手动接管或恢复。参见[联动验收与计时](docs/records/2026-12-30-room-automation.md)。
 
 ## 本机启动
 
@@ -16,9 +16,9 @@ uv run --locked uvicorn app.main:create_app --factory --host 127.0.0.1 --port 80
 
 也可执行 `sh start.sh`。服务启动时初始化或迁移 `data/smart-home.sqlite3`。可通过 `SMART_HOME_DB_PATH` 指定另一个数据库文件。健康检查为 `http://127.0.0.1:8000/api/health`，接口文档位于 `/api/docs`。
 
-**运行环境先按版本备份。** 停止旧后端后再启动本分支。应用自动备份并校验有版本的旧库。007 升到 010 会保留原布局、设备与历史，撤销旧会话。001～006 仍会经过原有 007 破坏性重建，备份不会自动导回。需要旧版数据时用原版后端打开备份副本。详见[数据库设计](docs/reference/database-design.md#原有数据如何交接)。
+**运行环境先按版本备份。** 停止旧后端后再启动本分支。应用自动备份并校验有版本的旧库。007 升到 012 会保留原布局、设备与历史，撤销旧会话。001～006 仍会经过原有 007 破坏性重建，备份不会自动导回。需要旧版数据时用原版后端打开备份副本。详见[数据库设计](docs/reference/database-design.md#原有数据如何交接)。
 
-与[前端 #9](https://github.com/ZheYi101/smart-home-frontend/pull/9)配套联调。开发时保持两个服务仅监听本机回环地址。代理转发原始 Host 和 Origin，HTTP 与 WebSocket 使用同源地址。
+与[前端](https://github.com/ZheYi101/smart-home-frontend)的 `feature/room-adaptation` 分支联调，合并后使用对应版本的 main。开发时保持两个服务仅监听本机回环地址。代理转发原始 Host 和 Origin，HTTP 与 WebSocket 使用同源地址。
 
 ### 登录与新建户型
 
@@ -73,6 +73,7 @@ bytes    26227993
 | [账号归属 008](app/persistence/migrations/008-account-ownership.sql) | 保留原有业务编号与历史，按账号隔离所有业务数据 |
 | [识图模板 009](app/persistence/migrations/009-photo-templates.sql) | 为已有模板库补足六种普通物品 |
 | [楼层归档 010](app/persistence/migrations/010-floor-archive.sql) | 保存归档几何和解除的场景引用 |
+| [房间联动 012](app/persistence/migrations/012-room-automation.sql) | 按房间保存策略，保留样本决策和接管记录，沿用原有 18 张表 |
 | [前端仓库](https://github.com/ZheYi101/smart-home-frontend) 的 `docs/README.md` | 前端页面、交互设计、UI 风格与联调记录 |
 
 ## 开发协作

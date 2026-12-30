@@ -1,6 +1,6 @@
 # 数据库设计
 
-当前数据库版本为 **010**。18 张业务和身份表保持不变。每个账号可以有零或一套住宅，每套住宅至少有一层。注册只初始化模板、能力及预设场景，创建户型时再写入住宅。活动几何集中在 `homes.layout_json`，内部 `schema_version` 与坐标版本仍为 1。图片和模型返回值只参与生成草稿。
+当前数据库版本为 **012**。18 张业务和身份表保持不变。每个账号可以有零或一套住宅，每套住宅至少有一层。注册只初始化模板、能力及预设场景，创建户型时再写入住宅。活动几何集中在 `homes.layout_json`，内部 `schema_version` 与坐标版本仍为 1。图片和模型返回值只参与生成草稿。
 
 ## 账号、楼层与迁移
 
@@ -10,10 +10,12 @@
 | [008 账号归属](../../app/persistence/migrations/008-account-ownership.sql) | 保留全局 `users`、`sessions`，其余 16 表增加 `owner_id`。保留布局、稳定编号、命令、状态历史、样本和场景运行，撤销旧会话 |
 | [009 识图模板](../../app/persistence/migrations/009-photo-templates.sql) | 增加椅子、电视、盆栽、茶几、冰箱和马桶的普通模板，按账号补缺。同名或同编号的已有模板按原定义保留 |
 | [010 楼层归档](../../app/persistence/migrations/010-floor-archive.sql) | `floors` 增加 `archived_at` 和 `archive_json`。归档时两个字段同时存在，活动层两者同时为空。活动楼层查询排除归档行 |
+| [011 命令历史索引](../../app/persistence/migrations/011-command-history.sql) | 按账号、设备与命令号回查确认历史，不改变窗户模板 |
+| [012 房间联动](../../app/persistence/migrations/012-room-automation.sql) | 复用房间、环境样本、设备与命令，增加规则、决策、恢复版本和触发样本关联 |
 
 ### 原有数据如何交接
 
-升级先停止旧进程。[初始化](../../app/persistence/sqlite.py)对有版本的旧库使用 SQLite 在线备份，文件保存在源库旁，包含已提交的 WAL 数据，通过 `quick_check` 后才执行迁移。007 → 010 生成 `.pre008-随机串.sqlite3`。若从 001～006 升级，先生成 `.pre007-随机串.sqlite3`，供旧版本恢复查阅。新建库无旧数据，不生成备份。回退时停服务，复制备份到新路径并用匹配的旧版服务打开。不要将旧程序直接连接到已升级的数据库。
+升级先停止旧进程。[初始化](../../app/persistence/sqlite.py)对有版本的旧库使用 SQLite 在线备份，文件保存在源库旁，包含已提交的 WAL 数据，通过 `quick_check` 后才执行迁移。010 → 012 生成 `.pre011-随机串.sqlite3`。007 → 012 生成 `.pre008-随机串.sqlite3`。若从 001～006 升级，先生成 `.pre007-随机串.sqlite3`，供旧版本恢复查阅。新建库无旧数据，不生成备份。回退时停服务，复制备份到新路径并用匹配的旧版服务打开。不要将旧程序直接连接到已升级的数据库。
 
 - 旧库有真实管理员时，按创建顺序把旧业务记录归给首位管理员，原操作人字段保持不变。原成员保留账号和密码，初始化独立的空白工作区后只管理自己的数据。账号切换需要重新登录。
 - 若仅有 `system-demo`，旧记录先保留在该历史身份下。[首个本机账号创建事务](../../app/persistence/accounts.py)延迟检查外键，整体接手旧记录并检查关联完整性。演示身份不能登录。后续注册只按[初始数据](../../app/persistence/account_defaults.sql)建自己的模板、能力和预设。
@@ -157,11 +159,15 @@
 - `users.password_hash` 保存带随机盐的 scrypt 派生结果。`sessions.token_digest` 保存随机令牌的 SHA-256 摘要，校验到期时间和撤销时间。系统演示身份不参与登录或首次管理员判定。
 - `device_commands.actor_id` 与 `scene_runs.actor_id` 记录手动操作人。请求号重传要与原操作者和意图一致。场景动作与动态温控仍走各自的来源。
 - 布局写回会核对 `temperature_sessions.room_id` 和当前设备位置。移房后同一事务写入结束时间和原因，设备及既有历史保留。
-- `environment_samples.illuminance_lux` 与 `occupied` 允许缺测，样本按时间与 ID 排序。可选环境联动沿用场景命令，来源为 `scene`，请求号为 `env-<样本 ID>-<随机号>`。手动保护从持久命令计算。仅跳过原因的说明保留在进程日志与最近联动缓存中，重启后不会回放。
+- `rooms.automation_json` 以版本号保护每套房间规则。空对象映射到关闭状态。调整阈值不影响几何版本。
+- `environment_samples.illuminance_lux` 与 `occupied` 允许缺测。采样按时间与 ID 排序。每次重算在 `automation_runs_json` 追加当时的规则、触发原因和结果。修改规则、恢复接管都不会更改采样时间。
+- 联动命令沿用 `source=scene`，`device_commands.environment_sample_id` 指向触发样本。仅当上一次成功操作来自同一房间的环境样本时，读数恢复才自动关灯或结束除湿。设备确认值、历史、成功命令同事务写回。
+- 手动接管按已确认命令的完成时间与保护分钟数计算，`devices.resumed_version` 记录主动恢复时的设备版本。只有更新的手动确认才再次获得接管。用当前账号和房间限制读取与释放。
+- 数据库使用本机 WAL。只在同一账号、线程的批量处理期间复用空闲连接。每次归还清理未提交事务，不在等待设备时持有写锁。运行中备份用 SQLite backup，不能单独拷贝主文件。
 
 ### 迁移验证
 
-启动后应得到 `PRAGMA user_version = 10`、`PRAGMA quick_check` 返回 `ok`、`PRAGMA foreign_key_check` 无返回行。检查所有住宅的 `json_valid(layout_json)`，核对每户活动楼层与快照对应、归档快照和归属完整性。复测见[迁移与验收记录](../records/2026-12-15-accounts-and-photo.md)。
+启动后应得到 `PRAGMA user_version = 12`、`PRAGMA quick_check` 返回 `ok`、`PRAGMA foreign_key_check` 无返回行。检查所有住宅的 `json_valid(layout_json)`，核对每户活动楼层与快照对应、归档快照和归属完整性。复测见[房间联动验收](../records/2026-12-30-room-automation.md)。
 
 ## 目录元数据（迁移 003）
 
@@ -301,6 +307,6 @@ erDiagram
 - 每个连接显式启用外键。按部署环境配置 WAL 和有界的 `busy_timeout`，用短事务处理写入。等待设备和场景延时发生在事务外。避免在网络共享目录运行数据库。
 - 后端单进程负责进程内设备队列和 WS 分发。重启后按持久任务状态恢复可重排工作，其余按本次中断收尾。启动时校验迁移版本，数据库、环境文件和演示口令由本地配置管理。
 - 账号使用加盐密码哈希，会话保存不可逆摘要。API 时间窗口和条数上限保护历史查询，保留策略优先覆盖课程演示与关键日志。
-- E1 可在既有环境样本上增加自动化策略、接管期限与结果日志。E2 另加机器人任务与轨迹表，复用设备状态及楼层几何。首版建表稿的机器人数据模型留到对应提高项设计。
+- E1 已使用现有环境样本保存决策。样本量较大时再评估按时间归档及独立日志索引，避免单条样本的重算数组长期增大。E2 另加机器人任务与轨迹表，复用设备状态及楼层几何。首版建表稿的机器人数据模型留到对应提高项设计。
 
 技术依据见 [SQLite 外键约束](https://www.sqlite.org/foreignkeys.html)和 [SQLite WAL 说明](https://www.sqlite.org/wal.html)。
