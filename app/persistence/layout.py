@@ -144,6 +144,7 @@ def encode_layout(home: HomeLayout) -> str:
 class SQLiteLayoutRepository:
     def __init__(self, database: SQLiteDatabase) -> None:
         self._database = database
+        self._location_cache: tuple[str, dict[str, tuple[str, str | None]]] | None = None
 
     def read(self) -> HomeLayout | None:
         with closing(self._database.connect()) as connection, connection:
@@ -783,6 +784,10 @@ class SQLiteLayoutRepository:
         row = connection.execute("SELECT layout_json FROM own_homes").fetchone()
         if row is None:
             return {}
+        # 每台设备确认时仍在当前事务读取户型，只有内容完全相同时复用索引。
+        cached = self._location_cache
+        if cached and cached[0] == row["layout_json"]:
+            return cached[1].copy()
         snapshot = SnapshotHome.model_validate_json(row["layout_json"])
         locations: dict[str, tuple[str, str | None]] = {}
         for floor in snapshot.floors:
@@ -793,4 +798,5 @@ class SQLiteLayoutRepository:
                     floor.id, doorway.room_ids[0] if doorway.room_ids else None)
             for window in floor.windows:
                 locations[window.id] = (floor.id, window.room_id)
+        self._location_cache = (row["layout_json"], locations.copy())
         return locations

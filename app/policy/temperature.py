@@ -108,10 +108,10 @@ def calculate_target(
     mode: TemperatureMode = "cool" if season == "summer" else "heat"
     if mode == "cool":
         target = float(normalized["coolTargetC"])
-        reasons.append(f"夏季目标温度基线 {target:.0f}°C，约束区间 24～28°C")
+        reasons.append(f"夏季目标温度基线 {target:g}°C，约束区间 24～28°C")
         if humidity > 70:
             target -= 1
-            reasons.append(f"湿度 {humidity:.0f}% 偏高，目标温度下调 1°C 加强降温除湿")
+            reasons.append(f"湿度 {humidity:g}% 偏高，目标温度下调 1°C 加强降温除湿")
         if indoor >= 29:
             target -= 1
             reasons.append(f"室内 {indoor:.1f}°C 明显偏高，目标温度下调 1°C")
@@ -121,7 +121,7 @@ def calculate_target(
         target = min(COOL_MAX, max(COOL_MIN, target))
     else:
         target = float(normalized["heatTargetC"])
-        reasons.append(f"冬季目标温度基线 {target:.0f}°C，约束区间 18～22°C")
+        reasons.append(f"冬季目标温度基线 {target:g}°C，约束区间 18～22°C")
         if indoor <= 17:
             target += 1
             reasons.append(f"室内 {indoor:.1f}°C 明显偏低，目标温度上调 1°C 加强制热")
@@ -131,7 +131,7 @@ def calculate_target(
         target = min(HEAT_MAX, max(HEAT_MIN, target))
 
     reasons.append(
-        f"采用室内 {indoor:.1f}°C、室外 {outdoor:.1f}°C、湿度 {humidity:.0f}% 作为本次依据"
+        f"采用室内 {indoor:.1f}°C、室外 {outdoor:.1f}°C、湿度 {humidity:g}% 作为本次依据"
     )
     return TemperatureCalculation(
         season=season,
@@ -159,20 +159,20 @@ def decide_power(
             desired = True
             action = "keep" if current_power else "turn_on"
             reason = (
-                f"室温 {indoor:.1f}°C ≥ 目标 {target:.0f}+1°C，"
+                f"室温 {indoor:.1f}°C ≥ 目标 {target:g}+1°C，"
                 f"{'制冷已开启，保持' if current_power else '开启制冷'}"
             )
         elif indoor <= target:
             desired = False
             action = "keep" if not current_power else "turn_off"
             reason = (
-                f"室温 {indoor:.1f}°C ≤ 目标 {target:.0f}°C，"
+                f"室温 {indoor:.1f}°C ≤ 目标 {target:g}°C，"
                 f"{'制冷已关闭，保持' if not current_power else '关闭制冷'}"
             )
         else:
             desired, action = current_power, "keep"
             reason = (
-                f"室温 {indoor:.1f}°C 处于目标 {target:.0f}°C 与 {target + 1:.0f}°C "
+                f"室温 {indoor:.1f}°C 处于目标 {target:g}°C 与 {target + 1:g}°C "
                 f"的 1°C 滞回区间，保持当前状态"
             )
     else:
@@ -180,20 +180,20 @@ def decide_power(
             desired = True
             action = "keep" if current_power else "turn_on"
             reason = (
-                f"室温 {indoor:.1f}°C ≤ 目标 {target:.0f}−1°C，"
+                f"室温 {indoor:.1f}°C ≤ 目标 {target:g}−1°C，"
                 f"{'制热已开启，保持' if current_power else '开启制热'}"
             )
         elif indoor >= target:
             desired = False
             action = "keep" if not current_power else "turn_off"
             reason = (
-                f"室温 {indoor:.1f}°C ≥ 目标 {target:.0f}°C，"
+                f"室温 {indoor:.1f}°C ≥ 目标 {target:g}°C，"
                 f"{'制热已关闭，保持' if not current_power else '关闭制热'}"
             )
         else:
             desired, action = current_power, "keep"
             reason = (
-                f"室温 {indoor:.1f}°C 处于目标 {target:.0f}°C 与 {target - 1:.0f}°C "
+                f"室温 {indoor:.1f}°C 处于目标 {target:g}°C 与 {target - 1:g}°C "
                 f"的 1°C 滞回区间，保持当前状态"
             )
     return TemperatureDecision(

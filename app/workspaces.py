@@ -36,7 +36,8 @@ class Workspace:
         self.devices = ManageDevices(devices, control, adapter, events, temperature.end_for_manual)
         self.scenes = ManageScenes(scenes, devices, control, temperature, events)
         adaptive = AdaptiveScene(environment, devices, control)
-        self.environment = ManageEnvironment(environment, temperature, events, adaptive)
+        self.environment = ManageEnvironment(environment, temperature, events, adaptive, devices)
+        self.control.on_manual_success = self.environment.manual_confirmed
 
 
 class Workspaces:
@@ -48,6 +49,7 @@ class Workspaces:
         # 只在事件循环中创建。模拟设备、控制队列和订阅者都不能跨账号共享。
         if user.id not in self._active:
             self._active[user.id] = Workspace(self.database.for_owner(user.id))
+            self._active[user.id].environment.restore_timers()
         return self._active[user.id]
 
     def recover(self) -> None:
@@ -63,6 +65,9 @@ class Workspaces:
 
     async def shutdown(self) -> None:
         for workspace in self._active.values():
+            await workspace.environment.shutdown()
+            await workspace.scenes.shutdown()
+            await workspace.temperature.shutdown()
             await workspace.control.shutdown()
         self._active.clear()
 

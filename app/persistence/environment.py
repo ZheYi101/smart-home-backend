@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from contextlib import closing
 import json
 from uuid import uuid4
 
 from app.domain.devices import utc_now
-from app.domain.environment import EnvironmentSample, TemperatureSession
+from app.domain.environment import (
+    AutomationRun, EnvironmentHistoryEntry, EnvironmentSample, RoomAutomation, TemperatureSession,
+)
 from app.persistence.layout import SQLiteLayoutRepository
 from app.persistence.sqlite import SQLiteDatabase
 
@@ -31,31 +32,80 @@ class SQLiteEnvironmentRepository:
         self._database = database
 
     def rooms(self) -> list[tuple[str, str]]:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             rows = connection.execute(
                 "SELECT id, name FROM own_rooms WHERE archived_at IS NULL ORDER BY name, id"
             ).fetchall()
             return [(row["id"], row["name"]) for row in rows]
 
     def room_exists(self, room_id: str) -> bool:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             return connection.execute(
                 "SELECT 1 FROM own_rooms WHERE id = ? AND archived_at IS NULL", (room_id,),
             ).fetchone() is not None
 
     def latest_for_room(self, room_id: str) -> EnvironmentSample | None:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             row = connection.execute(
                 SAMPLE_QUERY + " WHERE room_id = ? ORDER BY observed_at DESC, id DESC LIMIT 1",
                 (room_id,),
             ).fetchone()
             return None if row is None else _sample(row)
 
-    def latest_environment(self) -> list[tuple[str, str, EnvironmentSample | None]]:
-        result: list[tuple[str, str, EnvironmentSample | None]] = []
-        for room_id, room_name in self.rooms():
-            result.append((room_id, room_name, self.latest_for_room(room_id)))
-        return result
+    def latest_environment(self) -> list[tuple[str, str, RoomAutomation, EnvironmentSample | None, AutomationRun | None]]:
+        # 一次读事务取每间房的最新样本，房间多时也不用反复打开数据库。
+        with self._database.session() as connection:
+            rows = connection.execute("""
+                SELECT r.id AS room_key, r.name, r.automation_json, s.*,
+                       json_extract(s.automation_runs_json, '$[#-1]') AS last_run
+                FROM own_rooms AS r
+                LEFT JOIN own_environment_samples AS s ON s.id = (
+                    SELECT id FROM own_environment_samples WHERE room_id = r.id
+                    ORDER BY observed_at DESC, id DESC LIMIT 1
+                )
+                WHERE r.archived_at IS NULL ORDER BY r.name, r.id
+            """)
+            return [(
+                row["room_key"], row["name"], RoomAutomation.model_validate_json(row["automation_json"]),
+                _sample(row) if row["id"] is not None else None,
+                AutomationRun.model_validate_json(row["last_run"]) if row["last_run"] else None,
+            ) for row in rows]
+
+    def settings(self, room_id: str) -> RoomAutomation | None:
+        with self._database.session() as connection:
+            row = connection.execute("""
+                SELECT automation_json FROM own_rooms WHERE id = ? AND archived_at IS NULL
+            """, (room_id,)).fetchone()
+            return RoomAutomation.model_validate_json(row[0]) if row else None
+
+    def set_settings(self, room_id: str, settings: RoomAutomation) -> RoomAutomation | None:
+        updated = settings.model_copy(update={"version": settings.version + 1})
+        with self._database.session() as connection, connection:
+            saved = connection.execute("""
+                UPDATE rooms SET automation_json = ?
+                WHERE owner_id = current_owner() AND id = ? AND archived_at IS NULL
+                  AND COALESCE(json_extract(automation_json, '$.version'), 0) = ?
+            """, (updated.model_dump_json(by_alias=True), room_id, settings.version))
+            return updated if saved.rowcount else None
+
+    def history(self, room_id: str, limit: int) -> list[EnvironmentHistoryEntry]:
+        with self._database.session() as connection:
+            rows = connection.execute("""
+                SELECT * FROM own_environment_samples
+                WHERE room_id = ? ORDER BY observed_at DESC, id DESC LIMIT ?
+            """, (room_id, limit))
+            return [EnvironmentHistoryEntry(
+                **_sample(row).model_dump(), runs=json.loads(row["automation_runs_json"]),
+            ) for row in rows]
+
+    def record_run(self, room_id: str, sample_id: int, run: AutomationRun) -> None:
+        # 恢复接管或修改规则时保留原采样时间，避免将过期读数重新标成新鲜。
+        with self._database.session() as connection, connection:
+            connection.execute("""
+                UPDATE environment_samples SET automation_runs_json = json_insert(
+                    automation_runs_json, '$[#]', json(?)
+                ) WHERE owner_id = current_owner() AND room_id = ? AND id = ?
+            """, (run.model_dump_json(by_alias=True), room_id, sample_id))
 
     def add_sample(
         self,
@@ -70,7 +120,7 @@ class SQLiteEnvironmentRepository:
         occupied: bool | None = None,
     ) -> EnvironmentSample:
         observed_at = utc_now()
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             inserted = connection.execute("""
                 INSERT INTO environment_samples
                     (room_id, observed_at, indoor_c, outdoor_c, humidity_percent, source, season,
@@ -103,7 +153,7 @@ class SQLiteEnvironmentRepository:
         calculation: dict[str, object],
     ) -> TemperatureSession | None:
         session_id = uuid4().hex
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             device = connection.execute(
                 "SELECT item_id FROM own_devices WHERE id = ? AND archived_at IS NULL", (device_id,),
@@ -125,7 +175,7 @@ class SQLiteEnvironmentRepository:
             return session
 
     def active_session_for_device(self, device_id: str) -> TemperatureSession | None:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             row = connection.execute(
                 SESSION_QUERY + " WHERE ts.device_id = ? AND ts.ended_at IS NULL",
                 (device_id,),
@@ -139,11 +189,11 @@ class SQLiteEnvironmentRepository:
             query += " AND ts.room_id = ?"
             parameters.append(room_id)
         query += " ORDER BY ts.started_at, ts.id"
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             return [_session(row) for row in connection.execute(query, parameters)]
 
     def end_session_for_device(self, device_id: str, reason: str | None = None) -> bool:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
                 SELECT id, calculation_json FROM own_temperature_sessions
@@ -163,7 +213,7 @@ class SQLiteEnvironmentRepository:
     def update_session_decision(
         self, session_id: str, decision: dict[str, object],
     ) -> TemperatureSession | None:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             updated = connection.execute("""
                 UPDATE temperature_sessions
                 SET calculation_json = json_set(calculation_json, '$.lastDecision', json(?))

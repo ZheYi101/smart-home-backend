@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 from app.application.temperature import TemperatureFailure, TemperatureService, TemperatureSkip
 from app.control.events import EventBus
@@ -120,7 +121,9 @@ class ManageScenes:
             self._publish(run)
             return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
 
-        task = asyncio.create_task(self._execute(run.id, scene.actions))
+        # 条件未满足或同一请求重试不应打断原来的控制。
+        intents = {key: self._control.begin_intent(key) for key in {a.device_id for a in scene.actions}}
+        task = asyncio.create_task(self._execute(run.id, scene.actions, intents))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return SceneRunAccepted(run_id=run.id, scene_id=run.scene_id, status=run.status)
@@ -138,7 +141,9 @@ class ManageScenes:
                 return "场景内设备全部离线，已跳过本次运行"
         return None
 
-    async def _execute(self, run_id: str, actions: list[SceneAction]) -> None:
+    async def _execute(
+        self, run_id: str, actions: list[SceneAction], intents: dict[str, Callable[[], bool]],
+    ) -> None:
         run = self._scenes.set_run_status(run_id, "running")
         if run is not None:
             self._publish(run)
@@ -146,7 +151,7 @@ class ManageScenes:
             run = self._scenes.start_step(run_id, action.position)
             if run is not None:
                 self._publish(run)
-            status, reason, details = await self._perform(run_id, action)
+            status, reason, details = await self._perform(run_id, action, intents[action.device_id])
             run = self._scenes.finish_step(run_id, action.position, status, reason, details)
             if run is not None:
                 self._publish(run)
@@ -158,16 +163,20 @@ class ManageScenes:
         final = self._scenes.set_run_status(run_id, status, finished=True) or final
         self._publish(final)
 
-    async def _perform(self, run_id: str, action: SceneAction):
+    async def _perform(self, run_id: str, action: SceneAction, current: Callable[[], bool]):
         if action.delay_ms:
-            await asyncio.sleep(action.delay_ms / 1000)
+            deadline = asyncio.get_running_loop().time() + action.delay_ms / 1000
+            while current() and (remaining := deadline - asyncio.get_running_loop().time()) > 0:
+                await asyncio.sleep(min(.25, remaining))
+        if not current():
+            return "skipped", "该设备已由后续操作接管，跳过原场景动作", {}
         try:
             if action.action_type == "device_command":
-                return await self._run_command(run_id, action)
+                return await self._run_command(run_id, action, current)
             if action.action_type == "dynamic_temperature":
-                return await self._run_temperature(run_id, action)
+                return await self._run_temperature(run_id, action, current)
             if action.action_type == "stop_temperature":
-                details = await self._temperature.stop(action.device_id, action.parameters)
+                details = await self._temperature.stop(action.device_id, action.parameters, current)
                 return "succeeded", None, details
             raise ValueError(f"未知动作类型 {action.action_type}")
         except TemperatureSkip as error:
@@ -178,7 +187,7 @@ class ManageScenes:
         except Exception as error:  # noqa: BLE001 - one failed action must not stop the run
             return "failed", f"执行失败：{error}", {}
 
-    async def _run_command(self, run_id: str, action: SceneAction):
+    async def _run_command(self, run_id: str, action: SceneAction, current: Callable[[], bool]):
         if action.capability is None or action.value is None:
             return "failed", "设备命令动作缺少能力或参数", {}
         request_id = f"scene-{run_id[:8]}-{action.position}"
@@ -190,7 +199,7 @@ class ManageScenes:
                     capability=action.capability,
                     value=action.value,
                 ),
-                source="scene",
+                source="scene", is_current=current,
             )
         except DeviceError as error:
             return "failed", str(error), {"requestId": request_id}
@@ -203,11 +212,13 @@ class ManageScenes:
             return "failed", "未找到命令执行记录", details
         if record.status == "succeeded":
             return "succeeded", None, details
+        if not current():
+            return "skipped", "设备已被后续操作接管", details
         if record.status == "timed_out":
             return "timed_out", record.reason or "设备确认超时", details
         return "failed", record.reason or "设备执行失败", details
 
-    async def _run_temperature(self, run_id: str, action: SceneAction):
+    async def _run_temperature(self, run_id: str, action: SceneAction, current: Callable[[], bool]):
         device = self._devices.get(action.device_id)
         if device is None:
             return "failed", "温控设备不存在", {}
@@ -218,7 +229,7 @@ class ManageScenes:
             device,
             device.room_id,
             run_id,
-            strategy if isinstance(strategy, dict) else None,
+            strategy if isinstance(strategy, dict) else None, current,
         )
         return "succeeded", None, details
 
@@ -318,6 +329,11 @@ class ManageScenes:
                 position=position,
                 deviceId=device.device_id,
             )
+
+    async def shutdown(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
 
     def _publish(self, run: SceneRun) -> None:
         self._events.publish("scene.run", run.model_dump(by_alias=True))

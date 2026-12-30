@@ -29,6 +29,7 @@ class DeviceRepository(Protocol):
         value: object,
         source: str = "manual",
         actor_id: str | None = None,
+        environment_sample_id: int | None = None,
     ) -> tuple[CommandRecord, bool]: ...
 
     def set_command_status(
@@ -54,7 +55,15 @@ class DeviceControlService:
         self._events = events
         self._timeout = timeout_seconds
         self._locks: dict[str, asyncio.Lock] = {}
+        self._intents: dict[str, int] = {}
         self._tasks: set[asyncio.Task] = set()
+        self.on_manual_success: Callable[[DeviceSnapshot], None] | None = None
+
+    def begin_intent(self, device_id: str) -> Callable[[], bool]:
+        """同一台设备上，较新的用户操作取代先前场景尚未执行的步骤。"""
+        version = self._intents.get(device_id, 0) + 1
+        self._intents[device_id] = version
+        return lambda: self._intents.get(device_id) == version
 
     def validate(
         self,
@@ -84,6 +93,7 @@ class DeviceControlService:
         *,
         actor_id: str | None = None,
         is_current: Callable[[], bool] | None = None,
+        environment_sample_id: int | None = None,
     ) -> CommandSubmit:
         device, _ = self.validate(device_id, request.capability, request.value)
 
@@ -92,16 +102,19 @@ class DeviceControlService:
             self._require_same_intent(existing, request, source, actor_id)
             return CommandSubmit(command=self._view(existing), created=False)
 
+        self._check_lock_state(device, request.capability, request.value)
         if not device.online:
             raise DeviceError("DEVICE_OFFLINE", "设备离线，无法下发命令", 409, deviceId=device_id)
 
         record, created = self._repository.create_command(
-            device_id, request.request_id, request.capability, request.value, source, actor_id,
+            device_id, request.request_id, request.capability, request.value, source, actor_id, environment_sample_id,
         )
         self._require_same_intent(record, request, source, actor_id)
         if not created:
             return CommandSubmit(command=self._view(record), created=False)
 
+        if source == "manual":
+            self.begin_intent(device_id)
         task = asyncio.create_task(self._run(device, record, is_current))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -124,11 +137,20 @@ class DeviceControlService:
             if is_current is not None and not is_current():
                 self._fail(device.device_id, record.request_id, "failed", "命令已被更新的控制操作取消")
                 return
+            # 排队期间前一条命令可能刚开窗或刚上锁。以拿到设备锁后的确认值为准。
+            try:
+                latest, _ = self.validate(device.device_id, record.capability, record.value)
+                self._check_lock_state(latest, record.capability, record.value)
+                if not latest.online:
+                    raise DeviceError("DEVICE_OFFLINE", "设备离线", 409)
+            except DeviceError as error:
+                self._fail(device.device_id, record.request_id, "failed", str(error))
+                return
             self._repository.set_command_status(device.device_id, record.request_id, "running")
             self._publish_command(device.device_id, record.request_id, "running")
             try:
                 values = await asyncio.wait_for(
-                    self._adapter.execute(device, record.capability, record.value),
+                    self._adapter.execute(latest, record.capability, record.value),
                     timeout=self._timeout,
                 )
                 if is_current is not None and not is_current():
@@ -138,9 +160,11 @@ class DeviceControlService:
                     device.device_id, values, command_request_id=record.request_id,
                     expected_room_id=device.room_id if is_current is not None else None,
                 )
-                self._repository.set_command_status(device.device_id, record.request_id, "succeeded")
                 self._events.publish("device.state", snapshot.model_dump(by_alias=True))
                 self._publish_command(device.device_id, record.request_id, "succeeded")
+                if record.source == "manual" and self.on_manual_success is not None:
+                    # 联动计时及其通知与已经确认的设备命令分开处理。
+                    asyncio.get_running_loop().call_soon(self.on_manual_success, snapshot)
             except asyncio.TimeoutError:
                 self._fail(device.device_id, record.request_id, "timed_out", "设备确认超时")
             except DeviceOfflineError:
@@ -188,6 +212,20 @@ class DeviceControlService:
             value=record.value,
             reason=record.reason,
         )
+
+    @staticmethod
+    def _check_lock_state(device: DeviceSnapshot, key: str, value: object) -> None:
+        if device.type_id not in ("builtin.smart-door", "builtin.motorized-window"):
+            return
+        opening = device.values.get("opening", 0)
+        is_open = device.values.get("open") is True or (isinstance(opening, (float, int)) and opening > 0)
+        wants_open = (key == "open" and value is True) or (
+            key == "opening" and isinstance(value, (float, int)) and value > 0
+        )
+        if wants_open and device.values.get("locked") is True:
+            raise DeviceError("DEVICE_LOCKED", "请先解锁再打开", 409, deviceId=device.device_id)
+        if key == "locked" and value is True and is_open:
+            raise DeviceError("DEVICE_MUST_BE_CLOSED", "请完全关闭再上锁", 409, deviceId=device.device_id)
 
     @staticmethod
     def _require_same_intent(

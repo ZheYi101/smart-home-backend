@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
 
 from app.domain.devices import CommandRecord, DeviceError, DeviceSnapshot, HistoryEntry, utc_now
+from app.domain.environment import ManualHold
 from app.persistence.sqlite import SQLiteDatabase
 
 LocationIndex = Callable[[sqlite3.Connection], dict[str, tuple[str, str | None]]]
@@ -44,6 +46,9 @@ class SQLiteDeviceRepository:
         self._database = database
         self._item_locations = item_locations
 
+    def batch(self) -> AbstractContextManager[None]:
+        return self._database.batch()
+
     def _locations(self, connection: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
         return {} if self._item_locations is None else self._item_locations(connection)
 
@@ -53,7 +58,7 @@ class SQLiteDeviceRepository:
         room_id: str | None = None,
         type_id: str | None = None,
     ) -> list[DeviceSnapshot]:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             connection.execute("BEGIN")
             snapshots = self._active(connection, self._locations(connection), type_id)
         if floor_id is not None:
@@ -81,7 +86,7 @@ class SQLiteDeviceRepository:
 
     def preset_candidates(self) -> list[tuple[DeviceSnapshot, str | None]]:
         """在同一读事务内按户型顺序关联设备与房间用途，避免改名影响预设选取。"""
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             connection.execute("BEGIN")
             locations = self._locations(connection)
             devices = self._active(connection, locations)
@@ -93,7 +98,7 @@ class SQLiteDeviceRepository:
         return [(device, room_types.get(device.room_id)) for device in devices]
 
     def get(self, device_id: str) -> DeviceSnapshot | None:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             connection.execute("BEGIN")
             return self._get_with(connection, device_id)
 
@@ -107,7 +112,7 @@ class SQLiteDeviceRepository:
         return _snapshot(row, self._locations(connection).get(row["item_id"]))
 
     def capability(self, device_id: str, capability: str) -> dict | None:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             row = connection.execute("""
                 SELECT dc.capability_key, dc.value_type, dc.writable, dc.unit,
                        dc.constraints_json, dc.default_json
@@ -130,7 +135,7 @@ class SQLiteDeviceRepository:
             }
 
     def command(self, device_id: str, request_id: str) -> CommandRecord | None:
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             return self._command_with(connection, device_id, request_id)
 
     @staticmethod
@@ -153,16 +158,83 @@ class SQLiteDeviceRepository:
         )
 
     def manual_override(self, device_id: str, seconds: int) -> bool:
-        """待确认或最近成功的手动操作优先于环境联动，重启后仍生效。"""
-        with closing(self._database.connect()) as connection:
-            row = connection.execute("""
-                SELECT 1 FROM own_device_commands
-                WHERE device_id = ? AND source = 'manual'
-                  AND (status IN ('pending', 'running')
-                       OR (status = 'succeeded' AND unixepoch(finished_at) >= unixepoch() - ?))
+        """排队、确认中或尚未到期的手动操作优先。显式恢复只释放至当前确认版本。"""
+        cutoff = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z")
+        with self._database.session() as connection:
+            return connection.execute("""
+                SELECT 1 FROM own_device_commands c
+                JOIN own_devices d ON d.id = c.device_id
+                LEFT JOIN own_device_state_history h
+                  ON h.device_id = c.device_id AND h.command_request_id = c.request_id
+                WHERE c.device_id = ? AND c.source = 'manual'
+                  AND (c.status IN ('pending', 'running')
+                    OR (c.status = 'succeeded' AND c.finished_at > ? AND h.version > d.resumed_version))
                 LIMIT 1
-            """, (device_id, seconds)).fetchone()
-            return row is not None
+            """, (device_id, cutoff)).fetchone() is not None
+
+    def manual_holds(self, minutes: dict[str, int]) -> dict[str, list[ManualHold]]:
+        if not minutes:
+            return {}
+        result: dict[str, list[ManualHold]] = {}
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(minutes=max(minutes.values()))).isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z")
+        with self._database.session() as connection:
+            connection.execute("BEGIN")
+            locations = self._locations(connection)
+            rows = connection.execute("""
+                SELECT d.id, d.item_id, i.name, d.version, MAX(c.finished_at) AS last_manual
+                FROM own_device_commands c
+                JOIN own_devices d ON d.id = c.device_id
+                JOIN own_items i ON i.id = d.item_id
+                JOIN own_device_state_history h
+                  ON h.device_id = c.device_id AND h.command_request_id = c.request_id
+                WHERE c.source = 'manual' AND c.status = 'succeeded' AND c.finished_at > ?
+                  AND h.version > d.resumed_version AND d.archived_at IS NULL AND i.archived_at IS NULL
+                  AND d.device_type_id IN ('builtin.light', 'builtin.air_conditioner')
+                GROUP BY d.id ORDER BY i.name, d.id
+            """, (cutoff,))
+            for row in rows:
+                room_id = locations.get(row["item_id"], (None, None))[1]
+                if not room_id or room_id not in minutes:
+                    continue
+                until = datetime.fromisoformat(row["last_manual"]) + timedelta(minutes=minutes[room_id])
+                if until > now:
+                    result.setdefault(room_id, []).append(ManualHold(
+                        device_id=row["id"], device_name=row["name"], version=row["version"],
+                        until=until.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    ))
+        return result
+
+    def resume_automation(self, room_id: str, device_id: str, version: int) -> bool:
+        with self._database.session() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._get_with(connection, device_id)
+            if not current or current.room_id != room_id:
+                return False
+            return bool(connection.execute("""
+                UPDATE devices SET resumed_version = version
+                WHERE owner_id = current_owner() AND id = ? AND version = ?
+                  AND resumed_version < version AND archived_at IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM own_device_commands WHERE device_id = ?
+                                  AND source = 'manual' AND status IN ('pending','running'))
+            """, (device_id, version, device_id)).rowcount)
+
+    def last_control_room(self, device_id: str) -> str | None:
+        """只在该房间最近一次实际操作来自联动时，才能自动结束补光或除湿。"""
+        with self._database.session() as connection:
+            row = connection.execute("""
+                SELECT s.room_id
+                FROM own_device_state_history h
+                JOIN own_device_commands c ON c.device_id = h.device_id AND c.request_id = h.command_request_id
+                LEFT JOIN own_environment_samples s ON s.id = c.environment_sample_id
+                WHERE h.device_id = ? AND c.status = 'succeeded'
+                ORDER BY h.version DESC LIMIT 1
+            """, (device_id,)).fetchone()
+            return row[0] if row else None
 
     def create_command(
         self,
@@ -172,20 +244,26 @@ class SQLiteDeviceRepository:
         value: object,
         source: str = "manual",
         actor_id: str | None = None,
+        environment_sample_id: int | None = None,
     ) -> tuple[CommandRecord, bool]:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             if not connection.execute(
                 "SELECT 1 FROM own_devices WHERE id = ? AND archived_at IS NULL", (device_id,),
             ).fetchone():
                 raise DeviceError("DEVICE_NOT_FOUND", "设备已移除，请刷新布局", 404, deviceId=device_id)
+            if environment_sample_id is not None and not connection.execute(
+                "SELECT 1 FROM own_environment_samples WHERE id = ?", (environment_sample_id,),
+            ).fetchone():
+                raise DeviceError("SAMPLE_NOT_FOUND", "环境样本不存在", 404)
             try:
                 connection.execute("""
                     INSERT INTO device_commands
-                        (device_id, request_id, actor_id, source, capability_key, value_json, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                        (device_id, request_id, actor_id, source, capability_key, value_json, status, created_at,
+                         environment_sample_id)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """, (device_id, request_id, actor_id, source, capability,
-                      json.dumps(value, ensure_ascii=False), utc_now()))
+                      json.dumps(value, ensure_ascii=False), utc_now(), environment_sample_id))
             except sqlite3.IntegrityError:
                 existing = self._command_with(connection, device_id, request_id)
                 if existing is None:
@@ -204,7 +282,7 @@ class SQLiteDeviceRepository:
         reason: str | None = None,
     ) -> None:
         finished_at = utc_now() if status in ("succeeded", "failed", "timed_out") else None
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("""
                 UPDATE device_commands SET status = ?, reason = ?, finished_at = ?
                 WHERE owner_id = current_owner() AND device_id = ? AND request_id = ?
@@ -217,7 +295,7 @@ class SQLiteDeviceRepository:
         command_request_id: str | None = None,
         expected_room_id: str | None = None,
     ) -> DeviceSnapshot:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
                 SELECT online, state_json, version FROM own_devices
@@ -243,13 +321,22 @@ class SQLiteDeviceRepository:
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (device_id, version, now, row["online"],
                   json.dumps(state, ensure_ascii=False), command_request_id))
+            # 状态、历史与成功回执必须在同一事务中，避免重启时把已经生效的命令误判为失败。
+            if command_request_id is not None:
+                changed = connection.execute("""
+                    UPDATE device_commands SET status = 'succeeded', reason = NULL, finished_at = ?
+                    WHERE owner_id = current_owner() AND device_id = ? AND request_id = ?
+                      AND status = 'running'
+                """, (now, device_id, command_request_id)).rowcount
+                if changed != 1:
+                    raise RuntimeError("设备命令已结束，取消旧回执")
             snapshot = self._get_with(connection, device_id)
             if snapshot is None:
                 raise RuntimeError("设备状态写入后未找到设备")
             return snapshot
 
     def set_online(self, device_id: str, online: bool) -> DeviceSnapshot:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("""
                 SELECT online, state_json, version FROM own_devices
@@ -298,7 +385,7 @@ class SQLiteDeviceRepository:
             parameters.append(to_iso)
         query += " ORDER BY version DESC LIMIT ?"
         parameters.append(limit)
-        with closing(self._database.connect()) as connection:
+        with self._database.session() as connection:
             rows = connection.execute(query, parameters).fetchall()
         return [
             HistoryEntry(
@@ -311,7 +398,7 @@ class SQLiteDeviceRepository:
         ]
 
     def recover_interrupted_commands(self) -> int:
-        with closing(self._database.connect()) as connection, connection:
+        with self._database.session() as connection, connection:
             cursor = connection.execute("""
                 UPDATE device_commands
                 SET status = 'failed', reason = '服务重启中断', finished_at = ?

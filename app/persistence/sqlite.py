@@ -1,8 +1,10 @@
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 import logging
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
+from threading import local
 
 MIGRATION_DIR = Path(__file__).resolve().with_name("migrations")
 MIGRATIONS = (
@@ -16,6 +18,8 @@ MIGRATIONS = (
     MIGRATION_DIR / "008-account-ownership.sql",
     MIGRATION_DIR / "009-photo-templates.sql",
     MIGRATION_DIR / "010-floor-archive.sql",
+    MIGRATION_DIR / "011-command-history.sql",
+    MIGRATION_DIR / "012-room-automation.sql",
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -36,6 +40,7 @@ class SQLiteDatabase:
     def __init__(self, path: Path, owner_id: str = "system-demo") -> None:
         self._path = path.resolve()
         self._owner_id = owner_id
+        self._local = local()
 
     def for_owner(self, owner_id: str) -> "SQLiteDatabase":
         return SQLiteDatabase(self._path, owner_id)
@@ -50,6 +55,41 @@ class SQLiteDatabase:
             connection.close()
             raise
         return connection
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """同一账号、同一线程批量联动期间仅复用空闲连接，不共享事务。
+
+        各设备在等待确认时可交错执行。最后一组操作完成、失败或取消时立即释放。
+        """
+        pool = self._local
+        pool.depth = getattr(pool, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            pool.depth -= 1
+            if pool.depth == 0 and getattr(pool, "idle", None) is not None:
+                pool.idle.close()
+                pool.idle = None
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        """只包裹同步数据库访问。嵌套调用另借连接，未提交的读写在归还前回滚。"""
+        pool = self._local
+        connection = getattr(pool, "idle", None) or self.connect()
+        pool.idle = None
+        try:
+            yield connection
+        finally:
+            if getattr(pool, "depth", 0) and pool.idle is None:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    connection.close()
+                    raise
+                pool.idle = connection
+            else:
+                connection.close()
 
     def initialize(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +111,8 @@ class SQLiteDatabase:
                     connection.execute("PRAGMA foreign_keys = ON")
             if self._schema_version(connection) != SCHEMA_VERSION:
                 raise RuntimeError("SQLite 迁移版本与应用不匹配")
+            # 联动时需连续写入多台设备。只在本地库完成迁移后切换日志，不降低同步等级。
+            connection.execute("PRAGMA journal_mode = WAL").fetchone()
             connection.execute("SELECT revision FROM floors LIMIT 1").fetchone()
             connection.execute("SELECT revision FROM homes LIMIT 1").fetchone()
 

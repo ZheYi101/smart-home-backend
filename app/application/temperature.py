@@ -9,7 +9,7 @@ from app.domain.devices import CommandRequest, DeviceError, DeviceSnapshot, utc_
 from app.domain.environment import TemperatureCalculation, TemperatureSession
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.environment import SQLiteEnvironmentRepository
-from app.policy import temperature as policy
+from app.policy import adaptive, temperature as policy
 
 TERMINAL = {"succeeded", "failed", "timed_out"}
 SUPERSEDED = "手动控制或停止操作已接管，已跳过本次自动温控"
@@ -55,8 +55,13 @@ class TemperatureService:
         room_id: str,
         run_id: str,
         strategy: dict[str, object] | None,
+        scene_current: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
-        is_current = self._operation_guard(device.device_id, room_id)
+        active = self._operation_guard(device.device_id, room_id)
+
+        def is_current() -> bool:
+            return (scene_current is None or scene_current()) and active()
+
         async with self._operation_lock(device.device_id):
             self._require_current(is_current)
             current = self._devices.get(device.device_id)
@@ -76,6 +81,12 @@ class TemperatureService:
         sample = self._environment.latest_for_room(room_id)
         if sample is None:
             raise TemperatureSkip("房间缺少环境读数，跳过自动温控")
+        rules = self._environment.settings(room_id)
+        if rules and rules.enabled:
+            if self._devices.manual_override(device.device_id, rules.manual_minutes * 60):
+                raise TemperatureSkip("手动接管中，跳过自动温控")
+            if adaptive.vacant(sample, rules) and not policy.is_stale(sample.observed_at, adaptive.FRESH_MINUTES):
+                raise TemperatureSkip("房间无人，按房间规则保持关闭")
         season = sample.season or policy.season_for_month(datetime.now(UTC).month)
         calculation = policy.calculate_target(
             season,
@@ -203,20 +214,36 @@ class TemperatureService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def shutdown(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
     def sessions(self, room_id: str | None = None) -> list[TemperatureSession]:
         return self._environment.active_sessions(room_id)
 
+    def end_for_vacancy(self, room_id: str) -> None:
+        # 也要使正在启动、尚未写入会话表的温控命令失效。
+        for device in self._devices.list(room_id=room_id):
+            if device.type_id == "builtin.air_conditioner":
+                self._end(device.device_id, "房间无人，结束自动温控会话")
+
     def end_for_manual(self, device_id: str) -> bool:
+        return self._end(device_id, "手动接管，结束自动温控会话")
+
+    def _end(self, device_id: str, reason: str) -> bool:
         self._invalidate_operations(device_id)
         session = self._environment.active_session_for_device(device_id)
         if session is None:
             return False
-        self._environment.end_session_for_device(device_id, "手动接管，结束自动温控会话")
+        self._environment.end_session_for_device(device_id, reason)
         ended = session.model_copy(update={"ended_at": utc_now()})
-        self._publish_session(ended, "ended", "手动接管，结束自动温控会话")
+        self._publish_session(ended, "ended", reason)
         return True
 
-    async def stop(self, device_id: str, parameters: dict[str, object]) -> dict[str, object]:
+    async def stop(
+        self, device_id: str, parameters: dict[str, object], scene_current: Callable[[], bool] | None = None,
+    ) -> dict[str, object]:
         self._invalidate_operations(device_id)
         power_off = parameters.get("powerOff", True) is not False
         reason = parameters.get("reason")
@@ -235,7 +262,7 @@ class TemperatureService:
             raise TemperatureFailure("温控设备不存在")
         powered_off = False
         if power_off and bool(device.values.get("power")):
-            await self._submit(device, "power", False, f"stop-{uuid4().hex[:12]}")
+            await self._submit(device, "power", False, f"stop-{uuid4().hex[:12]}", scene_current)
             powered_off = True
         return {
             "sessionEnded": ended,
