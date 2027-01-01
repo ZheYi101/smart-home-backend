@@ -11,6 +11,8 @@ from app.domain.robot import CoveragePlan, GridPoint
 
 DEFAULT_CELL_CM = 25
 DEFAULT_ROBOT_RADIUS_CM = 14
+# 斜行一格的代价（相对直行一格为 1）。
+_DIAGONAL = math.sqrt(2)
 
 
 @dataclass
@@ -34,6 +36,13 @@ class GridMap:
         x, y = self.center(cell)
         return GridPoint(x_cm=round(x, 2), y_cm=round(y, 2))
 
+    def cell_of(self, point: tuple[float, float] | GridPoint) -> tuple[int, int]:
+        """坐标所在栅格；越界时夹到网格范围内，调用方再用 free 判断。"""
+        x, y = (point.x_cm, point.y_cm) if isinstance(point, GridPoint) else point
+        col = int((x - self.origin_x_cm) // self.cell_cm)
+        row = int((y - self.origin_y_cm) // self.cell_cm)
+        return min(max(col, 0), self.columns - 1), min(max(row, 0), self.rows - 1)
+
     def nearest_free(self, x_cm: float, y_cm: float) -> tuple[int, int] | None:
         if not self.free:
             return None
@@ -48,8 +57,15 @@ class GridMap:
         return best
 
 
+def _pick(mapping: dict, snake: str, camel: str, default=None):
+    """布局可能是用例层 dump 的 snake_case，也可能是前端原样的 camelCase。"""
+    if snake in mapping:
+        return mapping[snake]
+    return mapping.get(camel, default)
+
+
 def _polygon(vertices: list[dict]) -> list[tuple[float, float]]:
-    return [(float(v["x_cm"]), float(v["y_cm"])) for v in vertices]
+    return [(float(_pick(v, "x_cm", "xCm")), float(_pick(v, "y_cm", "yCm"))) for v in vertices]
 
 
 def _point_in_polygon(x: float, y: float, polygon: list[tuple[float, float]]) -> bool:
@@ -84,26 +100,43 @@ def _in_rotated_rect(
     return abs(local_x) <= width / 2 + margin and abs(local_y) <= depth / 2 + margin
 
 
-def _doorway_segments(layout: dict) -> list[tuple[float, float, float, float]]:
+def _wall_line(wall: dict) -> tuple[float, float, float, float] | None:
+    start_pt, end_pt = wall.get("start") or {}, wall.get("end") or {}
+    if not start_pt or not end_pt:
+        return None
+    return (
+        float(_pick(start_pt, "x_cm", "xCm")), float(_pick(start_pt, "y_cm", "yCm")),
+        float(_pick(end_pt, "x_cm", "xCm")), float(_pick(end_pt, "y_cm", "yCm")),
+    )
+
+
+def _floor_openings(layout: dict, closed_opening_ids: set[str] | None = None) -> list[dict]:
+    """只有落地门洞可供机器人通行；窗台下的窗户仍视为障碍。
+
+    closed_opening_ids 是关着的门：门板挡住门洞，按墙体处理，门后的房间随之不可达。
+    """
+    return [
+        opening for opening in layout.get("doorways", [])
+        if float(_pick(opening, "bottom_cm", "bottomCm", 0) or 0) <= 1
+        and opening.get("id") not in (closed_opening_ids or set())
+    ]
+
+
+def _doorway_segments(layout: dict, closed_opening_ids: set[str] | None = None) -> list[tuple[float, float, float, float]]:
     """把落地门洞换算成墙上的实际线段，供房间边界内缩检查放行。"""
     walls = {wall["id"]: wall for wall in layout.get("walls", []) if wall.get("id")}
     segments = []
-    for opening in layout.get("doorways", []):
-        if float(opening.get("bottom_cm", opening.get("bottomCm", 0))) > 1:
+    for opening in _floor_openings(layout, closed_opening_ids):
+        wall = walls.get(_pick(opening, "wall_id", "wallId"))
+        line = _wall_line(wall) if wall else None
+        if line is None:
             continue
-        wall = walls.get(opening.get("wall_id") or opening.get("wallId"))
-        if not wall:
-            continue
-        start_pt, end_pt = wall.get("start") or {}, wall.get("end") or {}
-        if not start_pt or not end_pt:
-            continue
-        x1, y1 = float(start_pt["x_cm"]), float(start_pt["y_cm"])
-        x2, y2 = float(end_pt["x_cm"]), float(end_pt["y_cm"])
+        x1, y1, x2, y2 = line
         length = math.hypot(x2 - x1, y2 - y1)
         if length <= 1e-9:
             continue
-        offset = float(opening.get("offset_cm", opening.get("offsetCm", 0)))
-        width = float(opening.get("width_cm", opening.get("widthCm", 0)))
+        offset = float(_pick(opening, "offset_cm", "offsetCm", 0))
+        width = float(_pick(opening, "width_cm", "widthCm", 0))
         low, high = (offset - width / 2) / length, (offset + width / 2) / length
         segments.append((
             x1 + (x2 - x1) * low, y1 + (y2 - y1) * low,
@@ -127,15 +160,14 @@ def _in_doorway(x: float, y: float, segments: list[tuple[float, float, float, fl
     return False
 
 
-def _openings_by_wall(layout: dict) -> dict[str, list[tuple[float, float]]]:
-    """只有落地门洞可供机器人通行；窗台下的窗户仍视为障碍。"""
+def _openings_by_wall(layout: dict, closed_opening_ids: set[str] | None = None) -> dict[str, list[tuple[float, float]]]:
     result: dict[str, list[tuple[float, float]]] = {}
-    for opening in layout.get("doorways", []):
-        wall_id = opening.get("wall_id") or opening.get("wallId")
-        if not wall_id or float(opening.get("bottom_cm", opening.get("bottomCm", 0))) > 1:
+    for opening in _floor_openings(layout, closed_opening_ids):
+        wall_id = _pick(opening, "wall_id", "wallId")
+        if not wall_id:
             continue
-        offset = float(opening.get("offset_cm", opening.get("offsetCm", 0)))
-        width = float(opening.get("width_cm", opening.get("widthCm", 0)))
+        offset = float(_pick(opening, "offset_cm", "offsetCm", 0))
+        width = float(_pick(opening, "width_cm", "widthCm", 0))
         result.setdefault(wall_id, []).append((offset - width / 2, offset + width / 2))
     return result
 
@@ -148,10 +180,12 @@ def build_grid(
     robot_radius_cm: float = DEFAULT_ROBOT_RADIUS_CM,
     start: tuple[float, float] | None = None,
     ignore_item_ids: set[str] | None = None,
+    closed_opening_ids: set[str] | None = None,
 ) -> GridMap:
     """按房间多边形、墙体、门洞与地面家具构建可通行栅格。
 
     ignore_item_ids 用于排除机器人自身等会移动的占位物品，避免其初始位置被当成永久障碍。
+    closed_opening_ids 是关着的门的门洞 id：门板挡住门洞，按墙体处理。
     """
     boundary = _polygon(layout.get("boundary") or [])
     rooms = [_polygon(room["vertices"]) for room in layout.get("rooms", []) if room.get("vertices")]
@@ -166,18 +200,16 @@ def build_grid(
     columns = max(1, math.ceil((max(xs) - origin_x) / cell_cm))
     rows = max(1, math.ceil((max(ys) - origin_y) / cell_cm))
 
-    openings = _openings_by_wall(layout)
-    doorway_segments = _doorway_segments(layout)
+    openings = _openings_by_wall(layout, closed_opening_ids)
+    doorway_segments = _doorway_segments(layout, closed_opening_ids)
     walls = []
     for wall in layout.get("walls", []):
-        start_point = wall.get("start") or {}
-        end_point = wall.get("end") or {}
-        if not start_point or not end_point:
+        line = _wall_line(wall)
+        if line is None:
             continue
-        x1, y1 = float(start_point["x_cm"]), float(start_point["y_cm"])
-        x2, y2 = float(end_point["x_cm"]), float(end_point["y_cm"])
+        x1, y1, x2, y2 = line
         length = math.hypot(x2 - x1, y2 - y1)
-        thickness = float(wall.get("thickness_cm", 12))
+        thickness = float(_pick(wall, "thickness_cm", "thicknessCm", 12))
         wall_id = wall.get("id", "")
         walls.append((x1, y1, x2, y2, length, thickness / 2 + robot_radius_cm, openings.get(wall_id, [])))
 
@@ -186,17 +218,17 @@ def build_grid(
     for item in layout.get("items", []):
         if item.get("id") in ignored:
             continue
-        if item.get("anchor_type", item.get("anchorType", "floor")) != "floor":
+        if _pick(item, "anchor_type", "anchorType", "floor") != "floor":
             continue
         anchor = item.get("position") or {}
         if "x_cm" not in anchor and "xCm" not in anchor:
             continue
-        cx = float(anchor.get("x_cm", anchor.get("xCm", 0)))
-        cy = float(anchor.get("y_cm", anchor.get("yCm", 0)))
+        cx = float(_pick(anchor, "x_cm", "xCm", 0))
+        cy = float(_pick(anchor, "y_cm", "yCm", 0))
         dimensions = item.get("dimensions") or {}
-        width = float(dimensions.get("width_cm", dimensions.get("widthCm", 0)))
-        depth = float(dimensions.get("depth_cm", dimensions.get("depthCm", 0)))
-        rotation = float(item.get("rotation_deg", item.get("rotationDeg", 0)))
+        width = float(_pick(dimensions, "width_cm", "widthCm", 0))
+        depth = float(_pick(dimensions, "depth_cm", "depthCm", 0))
+        rotation = float(_pick(item, "rotation_deg", "rotationDeg", 0))
         obstacles.append((cx, cy, width, depth, rotation, robot_radius_cm))
 
     free: set[tuple[int, int]] = set()
@@ -217,7 +249,7 @@ def build_grid(
                             continue
                         edge_clear = False
                         break
-                if edge_clear:
+                if not edge_clear:
                     break
             if not edge_clear:
                 continue
@@ -244,14 +276,39 @@ def build_grid(
     if start is not None:
         grid.dock = grid.nearest_free(start[0], start[1]) or (next(iter(free)) if free else (0, 0))
     elif free:
-        dock = min(free, key=lambda cell: (cell[0] + cell[1], cell[0]))
-        grid.dock = dock
+        grid.dock = min(free, key=lambda cell: (cell[0] + cell[1], cell[0]))
     return grid
 
 
 def _neighbors(cell: tuple[int, int]) -> list[tuple[int, int]]:
+    """四邻域，只用于连通性：不切角的八邻域移动与四邻域的连通关系相同。"""
     col, row = cell
     return [(col + 1, row), (col - 1, row), (col, row + 1), (col, row - 1)]
+
+
+def _moves(cell: tuple[int, int], domain: set[tuple[int, int]]) -> list[tuple[tuple[int, int], float]]:
+    """八邻域移动及代价：直行 1，斜行 √2。斜行不切角——两侧的直行格都必须可通行。"""
+    col, row = cell
+    moves: list[tuple[tuple[int, int], float]] = []
+    for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        neighbor = (col + dc, row + dr)
+        if neighbor in domain:
+            moves.append((neighbor, 1.0))
+    for dc, dr in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+        neighbor = (col + dc, row + dr)
+        if neighbor in domain and (col + dc, row) in domain and (col, row + dr) in domain:
+            moves.append((neighbor, _DIAGONAL))
+    return moves
+
+
+def _manhattan(a: tuple[int, int], b: tuple[int, int]) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _octile(a: tuple[int, int], b: tuple[int, int]) -> float:
+    """八邻域移动（直行 1、斜行 √2）下的最短距离估计，作 A* 启发式。"""
+    dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+    return max(dx, dy) + (_DIAGONAL - 2) * min(dx, dy)
 
 
 def reachable_cells(grid: GridMap, start: tuple[int, int]) -> set[tuple[int, int]]:
@@ -274,13 +331,13 @@ def a_star(
     goal: tuple[int, int],
     allowed: set[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
-    """四邻域 A*。allowed 用于限定当前连通区域，返回含起终点的格序列。"""
+    """八邻域 A*（斜行不切角）。allowed 用于限定当前连通区域，返回含起终点的格序列。"""
     domain = allowed if allowed is not None else grid.free
     if start not in domain or goal not in domain:
         return []
     if start == goal:
         return [start]
-    heap = [(abs(goal[0] - start[0]) + abs(goal[1] - start[1]), 0, start)]
+    heap = [(_octile(start, goal), 0.0, start)]
     came_from: dict[tuple[int, int], tuple[int, int]] = {}
     cost: dict[tuple[int, int], float] = {start: 0.0}
     while heap:
@@ -291,24 +348,23 @@ def a_star(
                 path.append(came_from[path[-1]])
             return list(reversed(path))
         base = cost[current]
-        for neighbor in _neighbors(current):
-            if neighbor not in domain:
-                continue
-            next_cost = base + 1
+        for neighbor, step in _moves(current, domain):
+            next_cost = base + step
             if next_cost < cost.get(neighbor, math.inf):
                 cost[neighbor] = next_cost
                 came_from[neighbor] = current
-                priority = next_cost + abs(goal[0] - neighbor[0]) + abs(goal[1] - neighbor[1])
-                heapq.heappush(heap, (priority, next_cost, neighbor))
+                heapq.heappush(heap, (next_cost + _octile(neighbor, goal), next_cost, neighbor))
     return []
 
 
 def _runs_by_row(cells: set[tuple[int, int]], rows: int) -> list[list[tuple[int, int]]]:
     runs: list[list[tuple[int, int]]] = []
+    by_row: dict[int, list[int]] = {}
+    for col, row in cells:
+        by_row.setdefault(row, []).append(col)
     for row in range(rows):
-        cols = sorted(col for col, r in cells if r == row)
         current: list[tuple[int, int]] = []
-        for col in cols:
+        for col in sorted(by_row.get(row, [])):
             if current and col != current[-1][0] + 1:
                 runs.append(current)
                 current = []
@@ -318,51 +374,122 @@ def _runs_by_row(cells: set[tuple[int, int]], rows: int) -> list[list[tuple[int,
     return runs
 
 
+def _zone_bounds(zone) -> tuple[float, float, float, float]:
+    """接受 RobotZone 或 snake_case / camelCase 字典，返回 (x0, y0, x1, y1)。"""
+    if isinstance(zone, dict):
+        x = float(_pick(zone, "x_cm", "xCm"))
+        y = float(_pick(zone, "y_cm", "yCm"))
+        width = float(_pick(zone, "width_cm", "widthCm"))
+        depth = float(_pick(zone, "depth_cm", "depthCm"))
+    else:
+        x, y, width, depth = zone.x_cm, zone.y_cm, zone.width_cm, zone.depth_cm
+    return x, y, x + width, y + depth
+
+
+def cells_in_rooms(grid: GridMap, rooms: list[dict], room_ids: list[str]) -> set[tuple[int, int]]:
+    """指定房间内的可通行格；房间不存在或没有名字时返回空集。"""
+    wanted = set(room_ids)
+    polygons = [_polygon(room["vertices"]) for room in rooms if room.get("id") in wanted and room.get("vertices")]
+    if not polygons:
+        return set()
+    return {cell for cell in grid.free if any(_point_in_polygon(*grid.center(cell), polygon) for polygon in polygons)}
+
+
+def cells_in_zone(grid: GridMap, zone) -> set[tuple[int, int]]:
+    """框选矩形覆盖到的可通行格（按格心判断）。"""
+    x0, y0, x1, y1 = _zone_bounds(zone)
+    return {
+        cell for cell in grid.free
+        if x0 <= (center := grid.center(cell))[0] <= x1 and y0 <= center[1] <= y1
+    }
+
+
 def plan_coverage(
     grid: GridMap,
     start: tuple[int, int] | None = None,
+    targets: set[tuple[int, int]] | None = None,
 ) -> CoveragePlan:
-    """牛耕式逐行扫描，段间用 A* 绕行连接；不可达格单独统计并给出反馈。"""
+    """牛耕式逐行扫描，段间用 A* 绕行连接。
+
+    段的访问顺序按“离当前位置最近的段优先”贪心选取（牛耕式单元分解的邻接图思想），
+    避免按行号遍历时在同一行的不同房间之间来回穿门。targets 限定要覆盖的格子，
+    用于按房间、划区以及回充后续扫；途经格也会计入覆盖。
+    """
     origin = grid.nearest_free(start[0], start[1]) if start is not None else grid.dock
     reachable = reachable_cells(grid, origin) if origin is not None else set()
     unreachable = grid.free - reachable
-    path: list[tuple[int, int]] = [origin] if origin is not None else []
+    todo = (set(targets) & reachable) if targets is not None else reachable
+    # 目标格里从起点走不到的部分；整层清扫时即所有不可达格。
+    blocked = (set(targets) - reachable) if targets is not None else unreachable
     if origin is None:
         return CoveragePlan(
             floor_id=grid.floor_id, cell_cm=grid.cell_cm, columns=grid.columns, rows=grid.rows,
-            free_cells=0, reachable_cells=0, unreachable_cells=0, path=[], coverage_percent=0,
+            free_cells=0, reachable_cells=0, unreachable_cells=0, target_cells=0, path=[], coverage_percent=0,
             reachable=False, message="当前户型没有可通行的地面空间，请先保存房间与家具布局",
         )
 
-    covered = {origin}
-    runs = _runs_by_row(reachable, grid.rows)
-    for index, run in enumerate(runs):
-        ordered = list(reversed(run)) if index % 2 else run
-        # 从整段中挑离当前位置最近的一端作为进入点，尽量少走回头路。
-        entry = min((ordered[0], ordered[-1]), key=lambda cell: abs(cell[0] - path[-1][0]) + abs(cell[1] - path[-1][1]))
-        link = a_star(grid, path[-1], entry, reachable)
-        path.extend(link[1:])
-        sequence = list(reversed(ordered)) if entry == ordered[-1] else ordered
-        for cell in sequence:
+    path_cells: list[tuple[int, int]] = [origin]
+    marks: list[bool] = [origin in todo]
+    covered = {origin} & todo
+
+    def record(cell: tuple[int, int]) -> None:
+        first = cell in todo and cell not in covered
+        if first:
+            covered.add(cell)
+        path_cells.append(cell)
+        marks.append(first)
+
+    current = origin
+    remaining = _runs_by_row(todo, grid.rows)
+    while remaining:
+        # 每次挑两端离当前位置最近的段，从近端进入，等价于在段邻接图上走最近邻。
+        index = min(
+            range(len(remaining)),
+            key=lambda i: min(_manhattan(current, remaining[i][0]), _manhattan(current, remaining[i][-1])),
+        )
+        run = remaining.pop(index)
+        if _manhattan(current, run[-1]) < _manhattan(current, run[0]):
+            run = run[::-1]
+        link = a_star(grid, current, run[0], reachable)
+        if not link:
+            continue
+        for cell in link[1:]:
+            record(cell)
+        for cell in run:
             if cell in covered:
                 continue
-            step = a_star(grid, path[-1], cell, reachable)
-            path.extend(step[1:])
-            covered.add(cell)
-        covered.update(ordered)
+            step = a_star(grid, path_cells[-1], cell, reachable)
+            if not step:
+                continue
+            for linked in step[1:]:
+                record(linked)
+        current = path_cells[-1]
 
     total = len(grid.free)
-    covered_percent = round(len(covered) / total * 100, 1) if total else 0
-    if unreachable:
-        message = f"家具或墙体封堵通路，{len(unreachable)} 个栅格不可达；已绕行覆盖其余区域"
+    covered_percent = round(len(covered) / len(todo) * 100, 1) if todo else 0
+    if not todo:
+        message = "所选范围内没有可到达的地面，请调整范围或先清理通路"
     else:
-        message = f"已按栅格牛耕式与 A* 规划覆盖 {len(covered)} 个可通行栅格"
+        message = coverage_summary(len(todo), len(blocked))
     return CoveragePlan(
         floor_id=grid.floor_id, cell_cm=grid.cell_cm, columns=grid.columns, rows=grid.rows,
-        free_cells=total, reachable_cells=len(reachable), unreachable_cells=len(unreachable),
-        path=[grid.point(cell) for cell in path], coverage_percent=covered_percent,
-        reachable=not unreachable, message=message,
+        free_cells=total, reachable_cells=len(reachable), unreachable_cells=len(blocked),
+        target_cells=len(todo), path=[grid.point(cell) for cell in path_cells], marks=marks,
+        coverage_percent=covered_percent, reachable=not blocked and bool(todo), message=message,
     )
+
+
+def coverage_summary(covered: int, blocked: int, closed_doors: list[str] | None = None) -> str:
+    """覆盖结果的一句话摘要：规划预览与清扫收尾共用同一口径，按实际格数措辞。
+
+    有门关着且存在不可达格时，把原因说成门而不是泛泛的「家具或墙体」，用户才知道该去开门。
+    """
+    if blocked:
+        if closed_doors:
+            label = "、".join(closed_doors)
+            return f"{label}未开，{blocked} 个栅格不可达；已绕行覆盖其余 {covered} 个栅格"
+        return f"家具或墙体封堵通路，{blocked} 个栅格不可达；已绕行覆盖其余 {covered} 个栅格"
+    return f"已按栅格牛耕式与 A* 规划覆盖 {covered} 个可通行栅格"
 
 
 def plan_dock(grid: GridMap, current: tuple[int, int] | None, dock: tuple[int, int] | None = None) -> list[tuple[int, int]]:

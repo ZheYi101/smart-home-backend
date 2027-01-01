@@ -3,7 +3,7 @@ import json
 import sqlite3
 
 from app.domain.devices import utc_now
-from app.domain.robot import GridPoint, RobotState, TrailPoint
+from app.domain.robot import GridPoint, RobotScope, RobotState, TrailPoint
 from app.persistence.sqlite import SQLiteDatabase
 
 ROBOT_QUERY = """
@@ -20,6 +20,11 @@ ROBOT_QUERY = """
 def _state(row: sqlite3.Row) -> RobotState:
     plan = json.loads(row["plan_json"])
     trail = json.loads(row["trail_json"])
+    path = [GridPoint(x_cm=point["x_cm"], y_cm=point["y_cm"]) for point in plan.get("path", [])]
+    # 旧快照没有首次到达标记时，按旧行为把每个路径点都计为覆盖。
+    marks = plan.get("marks")
+    if marks is None:
+        marks = [True] * len(path)
     return RobotState(
         device_id=row["device_id"],
         item_id=row["item_id"],
@@ -35,7 +40,14 @@ def _state(row: sqlite3.Row) -> RobotState:
         coverage_percent=row["coverage_percent"],
         covered_cells=int(plan.get("coveredCells", 0)),
         total_cells=int(plan.get("totalCells", 0)),
-        path=[GridPoint(x_cm=point["x_cm"], y_cm=point["y_cm"]) for point in plan.get("path", [])],
+        unreachable_cells=int(plan.get("unreachableCells", 0)),
+        scope=RobotScope.model_validate(plan["scope"]) if plan.get("scope") else None,
+        path=path,
+        marks=marks,
+        resume_path=[GridPoint(x_cm=point["x_cm"], y_cm=point["y_cm"]) for point in plan.get("resumePath", [])],
+        resume_marks=list(plan.get("resumeMarks", [])),
+        paused_from=plan.get("pausedFrom") or "",
+        closed_doors=list(plan.get("closedDoors", [])),
         trail=[TrailPoint(
             x_cm=point["x_cm"], y_cm=point["y_cm"],
             heading_deg=point["heading_deg"], at=point["at"],
@@ -68,7 +80,14 @@ class SQLiteRobotRepository:
         plan = {
             "coveredCells": state.covered_cells,
             "totalCells": state.total_cells,
+            "unreachableCells": state.unreachable_cells,
+            "scope": state.scope.model_dump(by_alias=True) if state.scope else None,
             "path": [point.model_dump() for point in state.path],
+            "marks": list(state.marks),
+            "resumePath": [point.model_dump() for point in state.resume_path],
+            "resumeMarks": list(state.resume_marks),
+            "pausedFrom": state.paused_from,
+            "closedDoors": list(state.closed_doors),
         }
         trail = [point.model_dump() for point in state.trail]
         with self._database.session() as connection, connection:

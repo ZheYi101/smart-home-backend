@@ -24,6 +24,26 @@ class TrailPoint(RobotModel):
     at: str
 
 
+class RobotZone(RobotModel):
+    """画布上框出的矩形清扫区域，左上角原点。"""
+
+    x_cm: float
+    y_cm: float
+    width_cm: float = Field(gt=0)
+    depth_cm: float = Field(gt=0)
+
+
+class RobotScope(RobotModel):
+    """一次清扫的范围：按房间或按区域；两者都为空表示整层。"""
+
+    room_ids: list[str] = Field(default_factory=list)
+    zone: RobotZone | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.room_ids and self.zone is None
+
+
 class CoveragePlan(RobotModel):
     floor_id: str
     cell_cm: int
@@ -32,10 +52,16 @@ class CoveragePlan(RobotModel):
     free_cells: int
     reachable_cells: int
     unreachable_cells: int
+    target_cells: int = 0
     path: list[GridPoint] = Field(default_factory=list)
+    # 与 path 对齐：该点是否首次覆盖一个目标格。只供用例层推进覆盖率，不进接口响应。
+    marks: list[bool] = Field(default_factory=list, exclude=True)
     coverage_percent: float = 0
     reachable: bool = True
     message: str = ""
+    scope: RobotScope | None = None
+    # 规划时关着的智能门名称。这些门按墙体处理，门后区域不可达；供消息与前端提示使用。
+    closed_doors: list[str] = Field(default_factory=list)
 
 
 class RobotState(RobotModel):
@@ -53,19 +79,33 @@ class RobotState(RobotModel):
     coverage_percent: float = 0
     covered_cells: int = 0
     total_cells: int = 0
+    unreachable_cells: int = 0
+    scope: RobotScope | None = None
+    # 规划时关着的智能门名称；收尾消息据此点名门，而不是泛泛的「家具或墙体」。
+    closed_doors: list[str] = Field(default_factory=list)
     path: list[GridPoint] = Field(default_factory=list)
     trail: list[TrailPoint] = Field(default_factory=list)
     message: str = ""
     version: int = 0
     updated_at: str = ""
+    # 以下字段只随快照落库，供续扫、重规划和重启恢复使用，不进 REST 与 WebSocket。
+    marks: list[bool] = Field(default_factory=list, exclude=True)
+    resume_path: list[GridPoint] = Field(default_factory=list, exclude=True)
+    resume_marks: list[bool] = Field(default_factory=list, exclude=True)
+    paused_from: str = Field(default="", exclude=True)
 
 
 class RobotList(RobotModel):
     items: list[RobotState] = Field(default_factory=list)
 
 
+class PlanPreview(RobotModel):
+    scope: RobotScope | None = None
+
+
 class RobotCommand(RobotModel):
     action: RobotAction
+    scope: RobotScope | None = None
 
 
 class RobotError(Exception):
