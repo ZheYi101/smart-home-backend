@@ -5,7 +5,7 @@ from pydantic.alias_generators import to_camel
 
 SceneKind = Literal["home", "away", "sleep", "custom"]
 SceneName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-SceneActionType = Literal["device_command", "dynamic_temperature", "stop_temperature"]
+SceneActionType = Literal["device_command", "dynamic_temperature", "stop_temperature", "robot_command"]
 SceneRunStatus = Literal["pending", "running", "succeeded", "partial", "failed", "skipped"]
 SceneStepStatus = Literal["pending", "running", "succeeded", "failed", "timed_out", "skipped"]
 

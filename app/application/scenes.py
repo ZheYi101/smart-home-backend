@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 
+from app.application.robot import ROBOT_TYPE, ManageRobots
 from app.application.temperature import TemperatureFailure, TemperatureService, TemperatureSkip
 from app.control.events import EventBus
 from app.control.service import DeviceControlService
 from app.domain.devices import CommandRequest, DeviceError, DeviceSnapshot
+from app.domain.robot import RobotError, RobotScope
 from app.domain.scenes import (
     CreateScene,
     RunScene,
@@ -25,6 +27,8 @@ from app.policy import temperature as policy
 from app.policy.presets import preset_actions
 
 TERMINAL = {"succeeded", "failed", "timed_out"}
+# 场景里的机器人指令动作：capability 复用为扫地机器人的指令名。
+ROBOT_ACTIONS = ("start", "pause", "resume", "stop", "dock")
 
 
 class ManageScenes:
@@ -35,6 +39,7 @@ class ManageScenes:
         control: DeviceControlService,
         temperature: TemperatureService,
         events: EventBus,
+        robots: ManageRobots | None = None,
         command_timeout: float = 6.0,
     ) -> None:
         self._scenes = scenes
@@ -42,6 +47,7 @@ class ManageScenes:
         self._control = control
         self._temperature = temperature
         self._events = events
+        self._robots = robots
         self._command_timeout = command_timeout
         self._tasks: set[asyncio.Task] = set()
 
@@ -178,6 +184,8 @@ class ManageScenes:
             if action.action_type == "stop_temperature":
                 details = await self._temperature.stop(action.device_id, action.parameters, current)
                 return "succeeded", None, details
+            if action.action_type == "robot_command":
+                return await self._run_robot(action, current)
             raise ValueError(f"未知动作类型 {action.action_type}")
         except TemperatureSkip as error:
             details = self._calculation_details(error)
@@ -233,6 +241,39 @@ class ManageScenes:
         )
         return "succeeded", None, details
 
+    async def _run_robot(self, action: SceneAction, current: Callable[[], bool]):
+        """机器人指令同步下发给仿真服务，RobotError 的中文消息直接作为步骤失败原因。"""
+        if self._robots is None:
+            return "failed", "机器人服务不可用", {}
+        scope = None
+        if action.capability == "start":
+            room_ids = action.parameters.get("roomIds")
+            scope = RobotScope(room_ids=list(room_ids) if isinstance(room_ids, list) else [])
+        try:
+            if action.capability == "start" and self._robot_busy(action.device_id):
+                # 幂等：机器人已经在清扫（含暂停、低电回充后续扫的路上）时不再从头重扫，
+                # 连续执行两次场景不会把进度清零；步骤仍算成功，并说明没有重复开始。
+                running = self._robots.get(action.device_id)
+                return "succeeded", None, {
+                    "robotStatus": running.status, "message": "机器人已在清扫中，未重复开始",
+                    "note": "already-running",
+                    "coveragePercent": running.coverage_percent, "totalCells": running.total_cells,
+                }
+            state = await self._robots.command(action.device_id, action.capability or "", scope)
+        except RobotError as error:
+            return "failed", str(error), {"code": error.code}
+        return "succeeded", None, {
+            "robotStatus": state.status,
+            "message": state.message,
+            "coveragePercent": state.coverage_percent,
+            "totalCells": state.total_cells,
+        }
+
+    def _robot_busy(self, device_id: str) -> bool:
+        """机器人是否正处在一个还没结束的清扫任务里：清扫中、暂停，或低电回充后还要续扫。"""
+        state = self._robots.get(device_id)
+        return state.status in ("cleaning", "paused") or bool(state.resume_path)
+
     async def _wait_command(self, device_id: str, request_id: str):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._command_timeout
@@ -271,7 +312,37 @@ class ManageScenes:
                 position=position, deviceId=action.device_id,
             )
         parameters = dict(action.parameters)
-        if action.action_type == "device_command":
+        if action.action_type == "robot_command":
+            if device.type_id != ROBOT_TYPE:
+                raise SceneError(
+                    "ACTION_DEVICE_UNSUPPORTED", f"第 {position + 1} 个动作的设备不是扫地机器人", 422,
+                    position=position, deviceId=device.device_id,
+                )
+            if action.capability not in ROBOT_ACTIONS:
+                raise SceneError(
+                    "INVALID_ROBOT_ACTION", f"第 {position + 1} 个动作的机器人指令无效", 422,
+                    position=position,
+                )
+            rooms = parameters.get("roomIds")
+            if action.capability == "start":
+                # roomIds 缺省表示整层清扫；其它指令不携带范围。
+                if rooms is None:
+                    rooms = []
+                if not isinstance(rooms, list) or not all(isinstance(item, str) and item for item in rooms):
+                    raise SceneError(
+                        "INVALID_ROBOT_SCOPE", f"第 {position + 1} 个动作的清扫范围无效", 422,
+                        position=position,
+                    )
+                parameters = {"roomIds": list(rooms)}
+            else:
+                parameters.pop("roomIds", None)
+        elif device.type_id == ROBOT_TYPE:
+            # 扫地机器人没有可写能力，不能当作普通设备或温控设备编排。
+            raise SceneError(
+                "ACTION_DEVICE_UNSUPPORTED", f"第 {position + 1} 个动作的设备是扫地机器人，请改用机器人指令", 422,
+                position=position, deviceId=device.device_id,
+            )
+        elif action.action_type == "device_command":
             if action.capability is None or action.value is None:
                 raise SceneError(
                     "ACTION_VALUE_REQUIRED", f"第 {position + 1} 个动作缺少能力或参数", 422,
@@ -314,7 +385,8 @@ class ManageScenes:
             device_name=device.name,
             room_id=device.room_id,
             capability=action.capability,
-            value=action.value,
+            # 机器人指令不携带设备值，统一归一化为 None。
+            value=None if action.action_type == "robot_command" else action.value,
             delay_ms=action.delay_ms,
             parameters=parameters,
         )
