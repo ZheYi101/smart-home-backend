@@ -98,6 +98,9 @@ class RobotState(RobotModel):
     resume_path: list[GridPoint] = Field(default_factory=list, exclude=True)
     resume_marks: list[bool] = Field(default_factory=list, exclude=True)
     paused_from: str = Field(default="", exclude=True)
+    # 任务收尾后的回座：回到充电座充满后要落到的状态与消息（清扫完成 / 部分不可达）；回不去时就地收尾。
+    pending_status: str = Field(default="", exclude=True)
+    pending_result: str = Field(default="", exclude=True)
 
 
 class RobotList(RobotModel):

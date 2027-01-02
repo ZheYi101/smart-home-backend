@@ -24,6 +24,8 @@ class GridMap:
     rows: int
     free: set[tuple[int, int]] = field(default_factory=set)
     dock: tuple[int, int] = (0, 0)
+    # 每个可通行格所在的房间 id；门洞里的格不在任何房间多边形内，没有房间数据时全为空串。
+    room_of: dict[tuple[int, int], str] = field(default_factory=dict)
 
     def center(self, cell: tuple[int, int]) -> tuple[float, float]:
         return (
@@ -187,7 +189,11 @@ def build_grid(
     closed_opening_ids 是关着的门的门洞 id：门板挡住门洞，按墙体处理。
     """
     boundary = _polygon(layout.get("boundary") or [])
-    rooms = [_polygon(room["vertices"]) for room in layout.get("rooms", []) if room.get("vertices")]
+    room_polys = [
+        (str(_pick(room, "id", "id", "") or ""), _polygon(room["vertices"]))
+        for room in layout.get("rooms", []) if room.get("vertices")
+    ]
+    rooms = [polygon for _, polygon in room_polys]
     allowed = rooms or ([boundary] if boundary else [])
     if not allowed:
         return GridMap(floor_id, cell_cm, 0, 0, 0, 0)
@@ -272,6 +278,9 @@ def build_grid(
                 free.add((col, row))
 
     grid = GridMap(floor_id, cell_cm, origin_x, origin_y, columns, rows, free)
+    for cell in free:
+        x, y = grid.center(cell)
+        grid.room_of[cell] = next((room_id for room_id, polygon in room_polys if _point_in_polygon(x, y, polygon)), "")
     if start is not None:
         grid.dock = grid.nearest_free(start[0], start[1]) or (next(iter(free)) if free else (0, 0))
     elif free:
@@ -298,10 +307,6 @@ def _moves(cell: tuple[int, int], domain: set[tuple[int, int]]) -> list[tuple[tu
         if neighbor in domain and (col + dc, row) in domain and (col, row + dr) in domain:
             moves.append((neighbor, _DIAGONAL))
     return moves
-
-
-def _manhattan(a: tuple[int, int], b: tuple[int, int]) -> int:
-    return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
 
 def _octile(a: tuple[int, int], b: tuple[int, int]) -> float:
@@ -366,21 +371,54 @@ def a_star(
     return []
 
 
-def _runs_by_row(cells: set[tuple[int, int]], rows: int) -> list[list[tuple[int, int]]]:
-    runs: list[list[tuple[int, int]]] = []
+def _runs_by_row(
+    cells: set[tuple[int, int]], rows: int, room_of: dict[tuple[int, int], str] | None = None,
+) -> list[tuple[list[tuple[int, int]], str]]:
+    """逐行的连续段及其所在房间。同一行里跨房间的段在房间边界处断开，一个房间扫完再去下一个。
+
+    门洞里的格不属于任何房间：并入同一行里左边最近的房间，行首则并入右边的。
+    """
+    rooms_of = room_of or {}
+    runs: list[tuple[list[tuple[int, int]], str]] = []
     by_row: dict[int, list[int]] = {}
     for col, row in cells:
         by_row.setdefault(row, []).append(col)
     for row in range(rows):
+        cols = sorted(by_row.get(row, []))
+        owners = [rooms_of.get((col, row), "") for col in cols]
+        for index in range(1, len(owners)):
+            owners[index] = owners[index] or owners[index - 1]
+        for index in range(len(owners) - 2, -1, -1):
+            owners[index] = owners[index] or owners[index + 1]
         current: list[tuple[int, int]] = []
-        for col in sorted(by_row.get(row, [])):
-            if current and col != current[-1][0] + 1:
-                runs.append(current)
+        owner = ""
+        for col, room in zip(cols, owners):
+            if current and (col != current[-1][0] + 1 or room != owner):
+                runs.append((current, owner))
                 current = []
             current.append((col, row))
+            owner = room
         if current:
-            runs.append(current)
+            runs.append((current, owner))
     return runs
+
+
+def _flood(grid: GridMap, start: tuple[int, int], allowed: set[tuple[int, int]]) -> tuple[dict, dict]:
+    """从起点到各格的最短路（八邻域，斜行 √2）：距离表与前驱表，用来按可走距离挑下一段。"""
+    dist = {start: 0.0}
+    came: dict[tuple[int, int], tuple[int, int]] = {}
+    heap = [(0.0, start)]
+    while heap:
+        base, current = heapq.heappop(heap)
+        if base > dist.get(current, math.inf):
+            continue
+        for neighbor, step in _moves(current, allowed):
+            cost = base + step
+            if cost < dist.get(neighbor, math.inf):
+                dist[neighbor] = cost
+                came[neighbor] = current
+                heapq.heappush(heap, (cost, neighbor))
+    return dist, came
 
 
 def _zone_bounds(zone) -> tuple[float, float, float, float]:
@@ -418,10 +456,12 @@ def plan_coverage(
     start: tuple[int, int] | None = None,
     targets: set[tuple[int, int]] | None = None,
 ) -> CoveragePlan:
-    """牛耕式逐行扫描，段间用 A* 绕行连接。
+    """牛耕式逐行扫描，段间用最短路绕行连接。
 
-    段的访问顺序按“离当前位置最近的段优先”贪心选取（牛耕式单元分解的邻接图思想），
-    避免按行号遍历时在同一行的不同房间之间来回穿门。targets 限定要覆盖的格子，
+    访问顺序：先把离当前位置最近的房间扫完，再换下一个房间；房间内每次挑两端离当前位置
+    最近的段，从近端进入（牛耕式单元分解的邻接图思想）。“最近”按可走距离算而不是直线距离：
+    门在墙另一侧的房间直线距离很近，实际要绕过门洞，按直线挑会先把近处的房间落下去别处，
+    最后再折回来补床边、桌边的窄条，一来一回全是重复经过。targets 限定要覆盖的格子，
     用于按房间、划区以及回充后续扫；途经格也会计入覆盖。
     """
     origin = grid.nearest_free(start[0], start[1]) if start is not None else grid.dock
@@ -448,31 +488,40 @@ def plan_coverage(
         path_cells.append(cell)
         marks.append(first)
 
+    def reach(dist: dict, run: list[tuple[int, int]]) -> float:
+        return min(dist.get(run[0], math.inf), dist.get(run[-1], math.inf))
+
     current = origin
-    remaining = _runs_by_row(todo, grid.rows)
-    while remaining:
-        # 每次挑两端离当前位置最近的段，从近端进入，等价于在段邻接图上走最近邻。
-        index = min(
-            range(len(remaining)),
-            key=lambda i: min(_manhattan(current, remaining[i][0]), _manhattan(current, remaining[i][-1])),
-        )
-        run = remaining.pop(index)
-        if _manhattan(current, run[-1]) < _manhattan(current, run[0]):
-            run = run[::-1]
-        link = a_star(grid, current, run[0], reachable)
-        if not link:
-            continue
-        for cell in link[1:]:
-            record(cell)
-        for cell in run:
-            if cell in covered:
-                continue
-            step = a_star(grid, path_cells[-1], cell, reachable)
-            if not step:
-                continue
-            for linked in step[1:]:
-                record(linked)
-        current = path_cells[-1]
+    rooms: dict[str, list[list[tuple[int, int]]]] = {}
+    for run, room in _runs_by_row(todo, grid.rows, grid.room_of):
+        rooms.setdefault(room, []).append(run)
+    while rooms:
+        dist, came = _flood(grid, current, reachable)
+        # 先去离当前位置（按可走距离）最近的房间，扫完再换房间，不在几个房间之间来回穿插。
+        room = min(rooms, key=lambda name: min(reach(dist, run) for run in rooms[name]))
+        while rooms[room]:
+            index = min(range(len(rooms[room])), key=lambda i: reach(dist, rooms[room][i]))
+            run = rooms[room].pop(index)
+            if dist.get(run[-1], math.inf) < dist.get(run[0], math.inf):
+                run = run[::-1]
+            link = [run[0]]
+            while link[-1] != current:
+                link.append(came[link[-1]])
+            link.reverse()
+            for cell in link[1:]:
+                record(cell)
+            for cell in run:
+                if cell in covered:
+                    continue
+                step = a_star(grid, path_cells[-1], cell, reachable)
+                if not step:
+                    continue
+                for linked in step[1:]:
+                    record(linked)
+            current = path_cells[-1]
+            if rooms[room]:
+                dist, came = _flood(grid, current, reachable)
+        del rooms[room]
 
     total = len(grid.free)
     covered_percent = round(len(covered) / len(todo) * 100, 1) if todo else 0

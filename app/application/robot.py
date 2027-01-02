@@ -199,6 +199,7 @@ class ManageRobots:
             state = self._apply_plan(
                 state, plan, status="cleaning", covered_cells=0, coverage_percent=0, trail=[],
                 resume_path=[], resume_marks=[], paused_from="", scope=plan.scope,
+                pending_status="", pending_result="",
             )
             self._start_task(device_id)
             return self._publish(state, persist=True, sync_device=True)
@@ -227,6 +228,7 @@ class ManageRobots:
             self._stop_task(device_id)
             state = self._drop_leg(
                 state, status="idle", resume_path=[], resume_marks=[], paused_from="", message="已停止清扫",
+                pending_status="", pending_result="",
             )
             return self._publish(state, persist=True, sync_device=True)
         # dock：手动回充只充电，不续扫。
@@ -237,11 +239,12 @@ class ManageRobots:
         if not route:
             closed = list(self._closed_doors(floor).values())
             state = self._drop_leg(state, status="unreachable", closed_doors=closed,
-                                   message=self._dock_blocked_message(closed))
+                                   message=self._dock_blocked_message(closed), pending_status="", pending_result="")
             return self._publish(state, persist=True, sync_device=True)
         state = state.model_copy(update={
             "status": "returning", "path": [grid.point(cell) for cell in route], "marks": [False] * len(route),
             "resume_path": [], "resume_marks": [], "paused_from": "", "message": "正在返回充电座",
+            "pending_status": "", "pending_result": "",
         })
         self._start_task(device_id)
         return self._publish(state, persist=True, sync_device=True)
@@ -282,7 +285,8 @@ class ManageRobots:
                     })
                 else:
                     updated = self._drop_leg(state, status="unreachable", closed_doors=closed,
-                                             message=reason + "，" + self._dock_blocked_message(closed))
+                                             message=self._return_blocked_message(state, closed),
+                                             pending_status="", pending_result="")
             else:
                 targets = self._remaining_cells(state, grid)
                 if not targets:
@@ -340,7 +344,8 @@ class ManageRobots:
                 }), persist=True, sync_device=True)
                 continue
             if state.status in ("cleaning", "returning") and not state.path:
-                self._publish(self._drop_leg(state, status="idle", message="重启后路径已清空，请重新开始清扫"),
+                self._publish(self._drop_leg(state, status="idle", message="重启后路径已清空，请重新开始清扫",
+                                             pending_status="", pending_result=""),
                               persist=True, sync_device=True)
                 continue
             self._start_task(state.device_id)
@@ -398,6 +403,9 @@ class ManageRobots:
         started_at 在任务从待机进入运行时记下、收尾时清空，暂停与回充续扫都算同一个任务；
         eta_seconds 按当前状态估算：行进看剩余路径长度，充电看还差多少电量，其余为空。
         """
+        # 任务收尾即清轨迹：轨迹只属于进行中的任务，扫完回座充满后地图上不再留着线。
+        if state.status not in RUNNING and state.trail:
+            state = state.model_copy(update={"trail": []})
         speed = self._step_cm / self._tick_seconds if self._tick_seconds > 0 else 0.0
         if state.status in ("cleaning", "returning") and speed > 0:
             eta: float | None = policy.path_length_cm(state.x_cm, state.y_cm, state.path) / speed
@@ -538,6 +546,12 @@ class ManageRobots:
             # 与抵座时的「已回充，正在充电」保持同一说法：回充指路上，充电指在座。
             return state.model_copy(update={"battery_percent": battery, "message": "正在充电" + pending})
         if not state.resume_path:
+            # 扫完回座：充满后落到收尾状态与收尾消息，而不是泛泛的「充电完成」。
+            if state.pending_status:
+                return state.model_copy(update={
+                    "battery_percent": battery, "status": state.pending_status, "message": state.pending_result,
+                    "pending_status": "", "pending_result": "",
+                })
             return state.model_copy(update={"battery_percent": battery, "status": "idle", "message": "充电完成，可开始清扫"})
         # 充满：先回到断点，再沿保存的剩余路径续扫。
         try:
@@ -563,26 +577,59 @@ class ManageRobots:
         })
 
     def _finish_leg(self, state: RobotState) -> bool:
-        """路径走完：回充段转入充电，清扫段收尾。返回 True 表示任务结束。"""
+        """路径走完：回充段转入充电；清扫段扫完先回充电座，充满后才算结束。返回 True 表示任务结束。"""
         if state.status == "returning":
             pending = "，充满后将继续清扫" if state.resume_path else ""
             state = self._drop_leg(
                 state, status="charging",
                 x_cm=state.dock_x_cm if state.dock_x_cm is not None else state.x_cm,
                 y_cm=state.dock_y_cm if state.dock_y_cm is not None else state.y_cm,
-                message="已回充，正在充电" + pending,
+                message=("已返回充电座" if state.pending_status else "已回充") + "，正在充电" + pending,
             )
             self._publish(state, persist=True, sync_device=True)
             return False
         # 收尾消息按实际计数生成：续扫、继续、重规划都会改写 message，不能用它的当前值当结果。
         blocked = state.unreachable_cells > 0
         summary = policy.coverage_summary(state.covered_cells, state.unreachable_cells, state.closed_doors)
+        outcome = {
+            "pending_status": "unreachable" if blocked else "idle",
+            "pending_result": summary if blocked else "清扫完成：" + summary,
+        }
+        # 扫完回座：能回到充电座就先回去再充电，充满后以收尾消息结束（下一次任务从充电座出发）；
+        # 回不去（门关着等）就地收尾，消息里保留清扫结果并说明为什么没回去。
+        try:
+            floor = self._floor_dict(state.floor_id)
+            grid = self._grid(state, floor)
+        except RobotError:
+            grid, floor = None, {}
+        route = policy.plan_dock(grid, (state.x_cm, state.y_cm)) if grid is not None else []
+        if route:
+            docked = len(route) <= 1
+            state = self._drop_leg(
+                state, status="charging" if docked else "returning",
+                path=[] if docked else [grid.point(cell) for cell in route],
+                marks=[] if docked else [False] * len(route),
+                x_cm=state.dock_x_cm if docked and state.dock_x_cm is not None else state.x_cm,
+                y_cm=state.dock_y_cm if docked and state.dock_y_cm is not None else state.y_cm,
+                resume_path=[], resume_marks=[], paused_from="",
+                message="已返回充电座，正在充电" if docked else ("已绕行覆盖可达区域" if blocked else "清扫完成") + "，正在返回充电座",
+                **outcome,
+            )
+            self._publish(state, persist=True, sync_device=True)
+            return False
+        closed = list(self._closed_doors(floor).values())
         state = self._drop_leg(
-            state, status="unreachable" if blocked else "idle",
-            message=summary if blocked else "清扫完成：" + summary,
+            state, status=outcome["pending_status"],
+            message=outcome["pending_result"] + "；" + self._dock_blocked_message(closed),
+            closed_doors=closed or state.closed_doors,
         )
         self._publish(state, persist=True, sync_device=True)
         return True
+
+    def _return_blocked_message(self, state: RobotState, closed: list[str]) -> str:
+        """回充路上路线断了：扫完回座的段要连同清扫结果一起说，用户才知道地已经扫完、只是没回去。"""
+        blocked = self._dock_blocked_message(closed)
+        return f"{state.pending_result}；{blocked}" if state.pending_result else blocked
 
     async def _run(self, device_id: str, generation: int) -> None:
         ticks = 0
@@ -593,7 +640,7 @@ class ManageRobots:
                     return
                 if state.status == "charging":
                     state = self._charge_tick(state)
-                    finished = state.status == "idle"
+                    finished = state.status not in ACTIVE
                     ticks += 1
                     # 充电和清扫一样节流落库：每 8 个 tick 同步一次，充满时立即落库。
                     sync = finished or ticks % PERSIST_EVERY == 0

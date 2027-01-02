@@ -36,10 +36,11 @@ class Workspace:
         self.control = control = DeviceControlService(devices, adapter, events)
         self.temperature = temperature = TemperatureService(environment, devices, control, events)
         self.devices = ManageDevices(devices, control, adapter, events, temperature.end_for_manual)
-        self.scenes = ManageScenes(scenes, devices, control, temperature, events)
+        # 机器人服务先于场景创建：场景的机器人指令动作复用它的同步命令入口。
+        self.robots = ManageRobots(SQLiteRobotRepository(database), devices, layouts, events)
+        self.scenes = ManageScenes(scenes, devices, control, temperature, events, robots=self.robots)
         adaptive = AdaptiveScene(environment, devices, control)
         self.environment = ManageEnvironment(environment, temperature, events, adaptive, devices)
-        self.robots = ManageRobots(SQLiteRobotRepository(database), devices, layouts, events)
         self.control.on_manual_success = self.environment.manual_confirmed
 
 
