@@ -569,6 +569,35 @@ class RobotServiceIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stopped.status, "idle")
         self.assertEqual(stopped.resume_path, [])
 
+    async def test_state_carries_cell_size_start_time_and_eta(self):
+        """cellCm 随规划写入；startedAt 任务期间有值、暂停与续扫不变、收尾清空；etaSeconds 行进时递减，暂停为空，充电按差多少电量估算。"""
+        started = await self.robots.command(self.device_id, "start")
+        self.assertEqual(started.cell_cm, self.robots.plan(self.device_id).cell_cm)
+        self.assertTrue(started.started_at)
+        self.assertGreater(started.eta_seconds or 0, 0)
+        await self._wait_for(lambda s: s.covered_cells > 20)
+        mid = self.robots.get(self.device_id)
+        self.assertEqual(mid.started_at, started.started_at)
+        self.assertLess(mid.eta_seconds, started.eta_seconds)
+        paused = await self.robots.command(self.device_id, "pause")
+        self.assertIsNone(paused.eta_seconds)
+        self.assertEqual(paused.started_at, started.started_at)
+        resumed = await self.robots.command(self.device_id, "resume")
+        self.assertEqual(resumed.started_at, started.started_at)
+        self.assertGreater(resumed.eta_seconds or 0, 0)
+        done = await self._wait_for(lambda s: s.status in ("idle", "unreachable"))
+        self.assertEqual((done.started_at, done.eta_seconds), (None, None))
+        self.assertEqual(done.cell_cm, started.cell_cm)
+
+        await self.robots.command(self.device_id, "dock")
+        returning = await self._wait_for(lambda s: s.status == "returning")
+        self.assertTrue(returning.started_at and returning.eta_seconds)
+        charging = await self._wait_for(lambda s: s.status == "charging")
+        expected = (100 - charging.battery_percent) / 2 * self.robots._tick_seconds
+        self.assertAlmostEqual(charging.eta_seconds or -1, expected, places=3)
+        idle = await self._wait_for(lambda s: s.status == "idle")
+        self.assertEqual((idle.started_at, idle.eta_seconds), (None, None))
+
     async def test_tick_events_are_incremental_and_persist_less_often(self):
         queue = self.events.subscribe()
         try:
@@ -602,6 +631,8 @@ class RobotServiceIntegrationTest(unittest.IsolatedAsyncioTestCase):
         try:
             reopened.restore_tasks()
             self.assertEqual(reopened.get(self.device_id).status, "paused")
+            # 任务开始时刻随快照持久化：重启后「已运行」时长不会归零。
+            self.assertEqual(reopened.get(self.device_id).started_at, paused.started_at)
             resumed = await reopened.command(self.device_id, "resume")
             self.assertEqual(resumed.status, "returning")
         finally:

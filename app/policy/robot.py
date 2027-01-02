@@ -7,9 +7,8 @@ from dataclasses import dataclass, field
 import heapq
 import math
 
-from app.domain.robot import CoveragePlan, GridPoint
+from app.domain.robot import DEFAULT_CELL_CM, CoveragePlan, GridPoint
 
-DEFAULT_CELL_CM = 25
 DEFAULT_ROBOT_RADIUS_CM = 14
 # 斜行一格的代价（相对直行一格为 1）。
 _DIAGONAL = math.sqrt(2)
@@ -309,6 +308,16 @@ def _octile(a: tuple[int, int], b: tuple[int, int]) -> float:
     """八邻域移动（直行 1、斜行 √2）下的最短距离估计，作 A* 启发式。"""
     dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
     return max(dx, dy) + (_DIAGONAL - 2) * min(dx, dy)
+
+
+def path_length_cm(start_x: float, start_y: float, path: list[GridPoint]) -> float:
+    """从当前位置沿剩余路径走到底的真实长度（厘米），用来估算剩余时间。"""
+    length = 0.0
+    x, y = start_x, start_y
+    for point in path:
+        length += math.hypot(point.x_cm - x, point.y_cm - y)
+        x, y = point.x_cm, point.y_cm
+    return length
 
 
 def reachable_cells(grid: GridMap, start: tuple[int, int]) -> set[tuple[int, int]]:

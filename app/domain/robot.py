@@ -6,6 +6,7 @@ from pydantic.alias_generators import to_camel
 
 RobotStatus = Literal["idle", "cleaning", "paused", "returning", "charging", "unreachable"]
 RobotAction = Literal["start", "pause", "resume", "stop", "dock"]
+DEFAULT_CELL_CM = 25
 
 
 class RobotModel(BaseModel):
@@ -83,6 +84,10 @@ class RobotState(RobotModel):
     scope: RobotScope | None = None
     # 规划时关着的智能门名称；收尾消息据此点名门，而不是泛泛的「家具或墙体」。
     closed_doors: list[str] = Field(default_factory=list)
+    # 栅格边长（算面积用）、当前任务的开始时刻与按当前推进方式估算的剩余秒数；待机时后两者为空。
+    cell_cm: int = DEFAULT_CELL_CM
+    started_at: str | None = None
+    eta_seconds: float | None = None
     path: list[GridPoint] = Field(default_factory=list)
     trail: list[TrailPoint] = Field(default_factory=list)
     message: str = ""

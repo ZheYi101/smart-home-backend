@@ -20,6 +20,7 @@ DOOR_TYPES = ("builtin.smart-door",)
 DEFAULT_TICK_SECONDS = 0.08
 DEFAULT_STEP_CM = 55
 BATTERY_PER_CM = 0.003
+CHARGE_PER_TICK = 2.0
 LOW_BATTERY = 15.0
 TRAIL_STEP_CM = 35
 TRAIL_TURN_MIN_CM = 10  # 转折点与上一个轨迹点的最小间距，避免同一点重复记录
@@ -27,6 +28,8 @@ TRAIL_LIMIT = 1200
 # 位姿每 tick 只更新缓存并广播；每 8 个 tick 随设备同步落库一次，状态迁移时立即落库。
 PERSIST_EVERY = 8
 ACTIVE = ("cleaning", "returning", "charging")
+# 任务未收尾的状态：面板按此显示「已运行」时长，暂停也算任务还没结束。
+RUNNING = (*ACTIVE, "paused")
 
 
 class ManageRobots:
@@ -165,7 +168,7 @@ class ManageRobots:
         return state.model_copy(update={
             "path": plan.path, "marks": plan.marks, "total_cells": plan.target_cells,
             "unreachable_cells": plan.unreachable_cells, "closed_doors": plan.closed_doors,
-            "message": plan.message, **changes,
+            "cell_cm": plan.cell_cm, "message": plan.message, **changes,
         })
 
     @staticmethod
@@ -190,7 +193,7 @@ class ManageRobots:
                 state = self._drop_leg(
                     state, status="unreachable", covered_cells=0, coverage_percent=0,
                     total_cells=plan.target_cells, unreachable_cells=plan.unreachable_cells,
-                    closed_doors=plan.closed_doors, message=plan.message,
+                    closed_doors=plan.closed_doors, cell_cm=plan.cell_cm, message=plan.message,
                 )
                 return self._publish(state, persist=True, sync_device=True)
             state = self._apply_plan(
@@ -389,6 +392,28 @@ class ManageRobots:
         if task and not task.done():
             task.cancel()
 
+    def _stamp(self, state: RobotState) -> RobotState:
+        """补上与推进方式无关的时间字段，再进缓存、落库和广播。
+
+        started_at 在任务从待机进入运行时记下、收尾时清空，暂停与回充续扫都算同一个任务；
+        eta_seconds 按当前状态估算：行进看剩余路径长度，充电看还差多少电量，其余为空。
+        """
+        speed = self._step_cm / self._tick_seconds if self._tick_seconds > 0 else 0.0
+        if state.status in ("cleaning", "returning") and speed > 0:
+            eta: float | None = policy.path_length_cm(state.x_cm, state.y_cm, state.path) / speed
+        elif state.status == "charging":
+            eta = max(0.0, (100.0 - state.battery_percent) / CHARGE_PER_TICK * self._tick_seconds)
+        else:
+            eta = None
+        started = state.started_at
+        if state.status in RUNNING:
+            started = started or utc_now()
+        else:
+            started = None
+        if eta == state.eta_seconds and started == state.started_at:
+            return state
+        return state.model_copy(update={"eta_seconds": eta, "started_at": started})
+
     def _publish(
         self,
         state: RobotState,
@@ -402,6 +427,7 @@ class ManageRobots:
 
         全量事件带完整 path 与 trail；增量事件省略这两项，改用 trailAppend 携带新增轨迹点。
         """
+        state = self._stamp(state)
         saved = self._robots.save(state) if persist or sync_device else state
         self._cache[saved.device_id] = saved
         if full is None:
@@ -506,7 +532,7 @@ class ManageRobots:
         )
 
     def _charge_tick(self, state: RobotState) -> RobotState:
-        battery = min(100.0, state.battery_percent + 2.0)
+        battery = min(100.0, state.battery_percent + CHARGE_PER_TICK)
         pending = "，充满后将继续清扫" if state.resume_path else ""
         if battery < 100.0:
             # 与抵座时的「已回充，正在充电」保持同一说法：回充指路上，充电指在座。

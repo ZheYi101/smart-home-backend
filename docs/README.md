@@ -16,6 +16,7 @@
 按日期记录实际发生的变更、决策原因、验证结果和待办，最近的条目放在最上面。有源码、验证证据或 PR 时附链接。影响长期规则的决策同时更新对应的 `reference/` 文档，并从记录链接过去。
 
 - [E2 机器人打磨与按房间 / 划区清扫实测](records/2027-01-01-robot-polish.md)
+- [机器人运行时状态的时间字段](records/2027-01-02-robot-timing-fields.md)
 - [F1～F5 复测与 E1 房间环境联动](records/2026-12-30-room-automation.md)
 - [E2 覆盖清扫与 E1 复查](records/2026-12-30-robot-cleaning.md)
 - [独立账号、拍照画房和楼层归档验收](records/2026-12-15-accounts-and-photo.md)

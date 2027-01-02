@@ -3,7 +3,7 @@ import json
 import sqlite3
 
 from app.domain.devices import utc_now
-from app.domain.robot import GridPoint, RobotScope, RobotState, TrailPoint
+from app.domain.robot import DEFAULT_CELL_CM, GridPoint, RobotScope, RobotState, TrailPoint
 from app.persistence.sqlite import SQLiteDatabase
 
 ROBOT_QUERY = """
@@ -48,6 +48,8 @@ def _state(row: sqlite3.Row) -> RobotState:
         resume_marks=list(plan.get("resumeMarks", [])),
         paused_from=plan.get("pausedFrom") or "",
         closed_doors=list(plan.get("closedDoors", [])),
+        cell_cm=int(plan.get("cellCm", DEFAULT_CELL_CM)),
+        started_at=plan.get("startedAt"),
         trail=[TrailPoint(
             x_cm=point["x_cm"], y_cm=point["y_cm"],
             heading_deg=point["heading_deg"], at=point["at"],
@@ -88,6 +90,8 @@ class SQLiteRobotRepository:
             "resumeMarks": list(state.resume_marks),
             "pausedFrom": state.paused_from,
             "closedDoors": list(state.closed_doors),
+            "cellCm": state.cell_cm,
+            "startedAt": state.started_at,
         }
         trail = [point.model_dump() for point in state.trail]
         with self._database.session() as connection, connection:

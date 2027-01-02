@@ -1,5 +1,11 @@
 # 后端开发与联调记录
 
+## 2027-01-02 E2 机器人：栅格边长、开始时刻与预计剩余
+
+- `RobotState` 新增 `cellCm` / `startedAt` / `etaSeconds`，由 `_stamp` 在 `_publish` 前统一补上：行进按剩余路径真实长度 ÷ 速度，充电按差多少电量 ÷ 每 tick 充量；暂停与待机为空。`cellCm` 与 `startedAt` 随 `plan_json` 持久化，重启恢复不归零。
+- `DEFAULT_CELL_CM` 挪到领域层供策略与持久化共用；新增 `policy.path_length_cm`。
+- `python -m unittest discover -s tests` 94 项通过，新增用例覆盖字段随状态变化的全程（含暂停、回充、充电）。[记录](2027-01-02-robot-timing-fields.md)
+
 ## 2027-01-01 E2 机器人：最近段排序、断点续扫、范围清扫与增量协议
 
 - 参考户型实测路径 501 m、62% 回头路，一次充电扫不完；段访问顺序改为最近邻贪心后 226.5 m，31 s 扫完整层剩余电量 47.6%。
