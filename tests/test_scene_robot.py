@@ -198,6 +198,27 @@ class SceneRobotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("totalCells", run.steps[0].details)
         self.assertEqual(self.robots.get(self.robot_id).status, "paused")
 
+    async def test_start_step_is_idempotent_while_robot_is_cleaning(self):
+        """机器人还在一个没结束的任务里（这里用暂停保证状态稳定）时再执行「开始清扫」：步骤成功但不重新开始。"""
+        await self.robots.command(self.robot_id, "start")
+        for _ in range(100):
+            if self.robots.get(self.robot_id).covered_cells > 0:
+                break
+            await asyncio.sleep(0.01)
+        paused = await self.robots.command(self.robot_id, "pause")
+        self.assertEqual(paused.status, "paused")
+        scene = self.scenes.create(CreateScene(name="再扫一次", enabled=True, actions=[
+            SceneActionInput(action_type="robot_command", device_id=self.robot_id, capability="start"),
+        ]))
+        accepted = self.scenes.run(scene.id, RunScene(request_id="run-start-again"))
+        run = await self._wait_run(accepted.run_id)
+        self.assertEqual(run.status, "succeeded")
+        self.assertEqual(run.steps[0].details.get("note"), "already-running")
+        self.assertIn("未重复开始", run.steps[0].details.get("message", ""))
+        after = self.robots.get(self.robot_id)
+        self.assertEqual((after.status, after.started_at, after.covered_cells), (paused.status, paused.started_at, paused.covered_cells))
+        self.assertEqual(after.scope, paused.scope)
+
     async def test_dock_step_returns_to_charge(self):
         scene = self.scenes.create(CreateScene(name="回充电座", enabled=True, actions=[
             SceneActionInput(action_type="robot_command", device_id=self.robot_id, capability="dock"),

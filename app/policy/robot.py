@@ -3,6 +3,7 @@
 不依赖数据库、协程或时钟，便于用固定户型复测绕行与不可达反馈。
 """
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import heapq
 import math
@@ -403,16 +404,30 @@ def _runs_by_row(
     return runs
 
 
-def _flood(grid: GridMap, start: tuple[int, int], allowed: set[tuple[int, int]]) -> tuple[dict, dict]:
-    """从起点到各格的最短路（八邻域，斜行 √2）：距离表与前驱表，用来按可走距离挑下一段。"""
+def _flood(
+    grid: GridMap,
+    start: tuple[int, int],
+    moves: dict[tuple[int, int], list[tuple[tuple[int, int], float]]],
+    until: Callable[[set[tuple[int, int]]], bool] | None = None,
+) -> tuple[dict, dict]:
+    """从起点到各格的最短路（八邻域，斜行 √2）：距离表与前驱表，用来按可走距离挑下一段。
+
+    moves 是按可通行域预先算好的邻接表（每次规划只算一遍）。until 接收「已确定最短距离的格」集合，
+    返回 True 时提前结束：挑最近段只需要若干端点的距离，端点都定下来后不必淹没整张图。
+    已经确定的端点距离不会再变，没确定的端点距离只会更大，所以提前停不影响挑出来的结果。
+    """
     dist = {start: 0.0}
     came: dict[tuple[int, int], tuple[int, int]] = {}
+    settled: set[tuple[int, int]] = set()
     heap = [(0.0, start)]
     while heap:
         base, current = heapq.heappop(heap)
         if base > dist.get(current, math.inf):
             continue
-        for neighbor, step in _moves(current, allowed):
+        settled.add(current)
+        if until is not None and until(settled):
+            break
+        for neighbor, step in moves[current]:
             cost = base + step
             if cost < dist.get(neighbor, math.inf):
                 dist[neighbor] = cost
@@ -449,6 +464,11 @@ def cells_in_zone(grid: GridMap, zone) -> set[tuple[int, int]]:
         cell for cell in grid.free
         if x0 <= (center := grid.center(cell))[0] <= x1 and y0 <= center[1] <= y1
     }
+
+
+def cells_in_zones(grid: GridMap, zones) -> set[tuple[int, int]]:
+    """多个框选矩形覆盖到的可通行格（并集）。"""
+    return set().union(*(cells_in_zone(grid, zone) for zone in zones)) if zones else set()
 
 
 def plan_coverage(
@@ -495,8 +515,10 @@ def plan_coverage(
     rooms: dict[str, list[list[tuple[int, int]]]] = {}
     for run, room in _runs_by_row(todo, grid.rows, grid.room_of):
         rooms.setdefault(room, []).append(run)
+    # 邻接表只算一遍；房间内挑段时只要剩下各段的两端距离都确定下来就停，不淹没整张图。
+    moves = {cell: _moves(cell, reachable) for cell in reachable}
     while rooms:
-        dist, came = _flood(grid, current, reachable)
+        dist, came = _flood(grid, current, moves)
         # 先去离当前位置（按可走距离）最近的房间，扫完再换房间，不在几个房间之间来回穿插。
         room = min(rooms, key=lambda name: min(reach(dist, run) for run in rooms[name]))
         while rooms[room]:
@@ -520,7 +542,11 @@ def plan_coverage(
                     record(linked)
             current = path_cells[-1]
             if rooms[room]:
-                dist, came = _flood(grid, current, reachable)
+                pending = rooms[room]
+                dist, came = _flood(
+                    grid, current, moves,
+                    until=lambda settled: all(run[0] in settled and run[-1] in settled for run in pending),
+                )
         del rooms[room]
 
     total = len(grid.free)

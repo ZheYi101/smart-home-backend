@@ -876,3 +876,51 @@ class RobotServiceIntegrationTest(unittest.IsolatedAsyncioTestCase):
         plan = self.robots.plan(self.device_id)
         self.assertEqual(plan.closed_doors, [])
         self.assertTrue(plan.reachable)
+
+    async def test_suction_command_sets_level_and_persists(self):
+        """切换吸力档位：状态与消息按档位更新、不改变任务状态，且档位随快照落库。"""
+        state = await self.robots.command(self.device_id, "suction", suction="strong")
+        self.assertEqual(state.suction, "strong")
+        self.assertIn("强力", state.message)
+        self.assertEqual(state.status, "idle")
+        persisted = SQLiteRobotRepository(self.database.for_owner("system-demo")).get(self.device_id)
+        self.assertEqual(persisted.suction, "strong")
+
+    async def test_suction_command_requires_level(self):
+        """不带档位的 suction 命令被拒绝：提示指定档位，状态码 422。"""
+        with self.assertRaises(RobotError) as caught:
+            await self.robots.command(self.device_id, "suction")
+        self.assertEqual(caught.exception.code, "SUCTION_REQUIRED")
+        self.assertEqual(caught.exception.status, 422)
+
+    async def test_suction_level_scales_motion_and_battery(self):
+        """同一状态推进一个 tick：档位越强走得越远、耗电越快。"""
+        started = await self.robots.command(self.device_id, "start")
+        moved = {}
+        for level in ("quiet", "standard", "strong"):
+            advanced, _ = self.robots._advance(started.model_copy(update={"suction": level}))
+            moved[level] = (
+                math.hypot(advanced.x_cm - started.x_cm, advanced.y_cm - started.y_cm),
+                started.battery_percent - advanced.battery_percent,
+            )
+        self.assertLess(moved["quiet"][0], moved["standard"][0])
+        self.assertLess(moved["standard"][0], moved["strong"][0])
+        self.assertLess(moved["quiet"][1], moved["standard"][1])
+        self.assertLess(moved["standard"][1], moved["strong"][1])
+
+    async def test_suction_change_keeps_task_running(self):
+        """清扫中切档：任务不被打断、路径不重排，下一次推进按新档位变慢，后台仿真继续跑。"""
+        started = await self.robots.command(self.device_id, "start")
+        self.assertEqual(started.status, "cleaning")
+        standard_moved, _ = self.robots._advance(started)
+        changed = await self.robots.command(self.device_id, "suction", suction="quiet")
+        self.assertEqual(changed.status, "cleaning")
+        self.assertEqual(changed.suction, "quiet")
+        self.assertEqual(len(changed.path), len(started.path))
+        quiet_moved, _ = self.robots._advance(changed)
+        self.assertLess(
+            math.hypot(quiet_moved.x_cm - changed.x_cm, quiet_moved.y_cm - changed.y_cm),
+            math.hypot(standard_moved.x_cm - started.x_cm, standard_moved.y_cm - started.y_cm),
+        )
+        # 切档没有停掉任务：后台仿真继续推进，位置随之变化。
+        await self._wait_for(lambda s: (s.x_cm, s.y_cm) != (changed.x_cm, changed.y_cm))

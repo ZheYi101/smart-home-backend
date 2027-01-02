@@ -250,6 +250,15 @@ class ManageScenes:
             room_ids = action.parameters.get("roomIds")
             scope = RobotScope(room_ids=list(room_ids) if isinstance(room_ids, list) else [])
         try:
+            if action.capability == "start" and self._robot_busy(action.device_id):
+                # 幂等：机器人已经在清扫（含暂停、低电回充后续扫的路上）时不再从头重扫，
+                # 连续执行两次场景不会把进度清零；步骤仍算成功，并说明没有重复开始。
+                running = self._robots.get(action.device_id)
+                return "succeeded", None, {
+                    "robotStatus": running.status, "message": "机器人已在清扫中，未重复开始",
+                    "note": "already-running",
+                    "coveragePercent": running.coverage_percent, "totalCells": running.total_cells,
+                }
             state = await self._robots.command(action.device_id, action.capability or "", scope)
         except RobotError as error:
             return "failed", str(error), {"code": error.code}
@@ -259,6 +268,11 @@ class ManageScenes:
             "coveragePercent": state.coverage_percent,
             "totalCells": state.total_cells,
         }
+
+    def _robot_busy(self, device_id: str) -> bool:
+        """机器人是否正处在一个还没结束的清扫任务里：清扫中、暂停，或低电回充后还要续扫。"""
+        state = self._robots.get(device_id)
+        return state.status in ("cleaning", "paused") or bool(state.resume_path)
 
     async def _wait_command(self, device_id: str, request_id: str):
         loop = asyncio.get_running_loop()

@@ -52,6 +52,7 @@ def _state(row: sqlite3.Row) -> RobotState:
         started_at=plan.get("startedAt"),
         pending_status=plan.get("pendingStatus") or "",
         pending_result=plan.get("pendingResult") or "",
+        suction=plan.get("suction") or "standard",
         trail=[TrailPoint(
             x_cm=point["x_cm"], y_cm=point["y_cm"],
             heading_deg=point["heading_deg"], at=point["at"],
@@ -96,6 +97,7 @@ class SQLiteRobotRepository:
             "startedAt": state.started_at,
             "pendingStatus": state.pending_status,
             "pendingResult": state.pending_result,
+            "suction": state.suction,
         }
         trail = [point.model_dump() for point in state.trail]
         with self._database.session() as connection, connection:

@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import math
+from datetime import datetime
+from uuid import uuid4
 
 from app.control.events import EventBus
 from app.domain.devices import utc_now
 from app.domain.robot import (
-    CoveragePlan, GridPoint, RobotAction, RobotError, RobotList, RobotScope, RobotState, TrailPoint,
+    CoveragePlan, GridPoint, RobotAction, RobotError, RobotList, RobotRun, RobotRunList, RobotRunStatus,
+    RobotScope, RobotState, SuctionLevel, TrailPoint,
 )
 from app.persistence.devices import SQLiteDeviceRepository
 from app.persistence.layout import SQLiteLayoutRepository
 from app.persistence.robot import SQLiteRobotRepository
+from app.persistence.robot_runs import SQLiteRobotRunRepository
 from app.policy import robot as policy
 
 ROBOT_TYPE = "builtin.robot_vacuum"
@@ -30,6 +34,11 @@ PERSIST_EVERY = 8
 ACTIVE = ("cleaning", "returning", "charging")
 # 任务未收尾的状态：面板按此显示「已运行」时长，暂停也算任务还没结束。
 RUNNING = (*ACTIVE, "paused")
+# 吸力档位对行进的影响：速度倍率与耗电倍率（相对标准档）。
+SUCTION_EFFECT = {
+    "quiet": {"speed": 0.6, "battery": 0.6}, "standard": {"speed": 1.0, "battery": 1.0}, "strong": {"speed": 1.3, "battery": 1.8},
+}
+SUCTION_TEXT = {"quiet": "安静", "standard": "标准", "strong": "强力"}
 
 
 class ManageRobots:
@@ -42,6 +51,7 @@ class ManageRobots:
         *,
         tick_seconds: float = DEFAULT_TICK_SECONDS,
         step_cm: float = DEFAULT_STEP_CM,
+        runs: SQLiteRobotRunRepository | None = None,
     ) -> None:
         self._robots = robots
         self._devices = devices
@@ -49,6 +59,8 @@ class ManageRobots:
         self._events = events
         self._tick_seconds = tick_seconds
         self._step_cm = step_cm
+        # 清扫记录仓储：缺省 None（不记历史），只在任务收尾时写入。
+        self._runs = runs
         self._tasks: dict[str, asyncio.Task] = {}
         self._cache: dict[str, RobotState] = {}
         self._ticks: dict[str, int] = {}
@@ -68,6 +80,13 @@ class ManageRobots:
     def get(self, device_id: str) -> RobotState:
         state = self._cache.get(device_id) or self._require(device_id)
         return state
+
+    def runs(self, device_id: str, limit: int = 20) -> RobotRunList:
+        """某台机器人的清扫历史，最新的在前；未接记录仓储时返回空列表。"""
+        self._require(device_id)
+        if self._runs is None:
+            return RobotRunList()
+        return self._runs.list(device_id, limit)
 
     def _require(self, device_id: str) -> RobotState:
         # 缓存里有正在推进的最新位姿；只有首次见到设备时才读库补建。
@@ -132,8 +151,8 @@ class ManageRobots:
         """把清扫范围换算成目标格；整层清扫返回 None。"""
         if scope is None or scope.is_empty:
             return None
-        if scope.zone is not None:
-            cells = policy.cells_in_zone(grid, scope.zone)
+        if scope.boxes:
+            cells = policy.cells_in_zones(grid, scope.boxes)
         else:
             cells = policy.cells_in_rooms(grid, floor.get("rooms", []), scope.room_ids)
         if not cells:
@@ -176,19 +195,21 @@ class ManageRobots:
         """结束当前一段行进：清空路径与标记。"""
         return state.model_copy(update={"path": [], "marks": [], **changes})
 
-    async def command(self, device_id: str, action: RobotAction, scope: RobotScope | None = None) -> RobotState:
+    async def command(self, device_id: str, action: RobotAction, scope: RobotScope | None = None, suction: SuctionLevel | None = None) -> RobotState:
         state = self._require(device_id)
         device = self._devices.get(device_id)
         if device is None:
             raise RobotError("ROBOT_NOT_FOUND", "机器人设备已移除", 404, deviceId=device_id)
-        if action in ("start", "resume", "dock") and not device.online:
+        if action in ("start", "resume", "dock", "suction") and not device.online:
             raise RobotError("ROBOT_OFFLINE", "机器人离线，请先恢复在线状态", 409, deviceId=device_id)
         low = RobotError("BATTERY_LOW", f"电量低于 {LOW_BATTERY:.0f}%，请先回充", 409, deviceId=device_id)
         if action == "start":
             if state.battery_percent < LOW_BATTERY:
                 raise low
-            self._stop_task(device_id)
             plan = self._plan(state, scope)
+            self._abandon_run(state, "已重新开始清扫，上一次清扫提前结束")
+            self._stop_task(device_id)
+            state = state.model_copy(update={"started_at": None})
             if not plan.free_cells or not plan.target_cells:
                 state = self._drop_leg(
                     state, status="unreachable", covered_cells=0, coverage_percent=0,
@@ -225,29 +246,75 @@ class ManageRobots:
             self._start_task(device_id)
             return self._publish(state, persist=True, sync_device=True)
         if action == "stop":
+            self._abandon_run(state, "已停止清扫")
             self._stop_task(device_id)
             state = self._drop_leg(
                 state, status="idle", resume_path=[], resume_marks=[], paused_from="", message="已停止清扫",
                 pending_status="", pending_result="",
             )
             return self._publish(state, persist=True, sync_device=True)
-        # dock：手动回充只充电，不续扫。
-        self._stop_task(device_id)
+        if action == "suction":
+            if suction is None:
+                raise RobotError("SUCTION_REQUIRED", "请指定吸力档位", 422, deviceId=device_id)
+            state = state.model_copy(update={"suction": suction, "message": f"已切换到{SUCTION_TEXT[suction]}吸力"})
+            return self._publish(state, persist=True, sync_device=True)
+        # dock：手动回充只充电，不续扫。先算路线再停旧任务：楼层读不到时进行中的任务不受影响。
         floor = self._floor_dict(state.floor_id)
         grid = self._grid(state, floor)
         route = policy.plan_dock(grid, (state.x_cm, state.y_cm), grid.dock)
+        # 没扫完就被回充顶掉的那次记一条「已停止」，结果同时写进 pending_result：充电途中再叫停不会重记。
+        abandoned = self._abandon_run(state, "已手动回充，清扫未完成")
+        self._stop_task(device_id)
+        result = "已手动回充，清扫未完成" if abandoned else ""
         if not route:
             closed = list(self._closed_doors(floor).values())
             state = self._drop_leg(state, status="unreachable", closed_doors=closed,
-                                   message=self._dock_blocked_message(closed), pending_status="", pending_result="")
+                                   message=self._dock_blocked_message(closed), pending_status="", pending_result=result)
             return self._publish(state, persist=True, sync_device=True)
         state = state.model_copy(update={
             "status": "returning", "path": [grid.point(cell) for cell in route], "marks": [False] * len(route),
             "resume_path": [], "resume_marks": [], "paused_from": "", "message": "正在返回充电座",
-            "pending_status": "", "pending_result": "",
+            "pending_status": "", "pending_result": result,
         })
         self._start_task(device_id)
         return self._publish(state, persist=True, sync_device=True)
+
+    def _record_run(self, state_before: RobotState, status: RobotRunStatus, *, message: str | None = None) -> None:
+        """任务收尾写一条清扫记录：计数与范围取收尾前的状态，历史故障绝不影响推进循环。
+
+        只在任务运行中收尾时写；started_at 缺失就用收尾时刻兜底，时长不小于 0。
+        pending_result 非空说明这次任务的结果早已记过（扫完回座，或被手动回充顶掉），
+        之后回充、充电途中再被打断都不再记：一次任务只有一条记录。
+        """
+        if self._runs is None or state_before.status not in RUNNING or state_before.pending_result:
+            return
+        finished = utc_now()
+        started = state_before.started_at or finished
+        try:
+            span = (datetime.fromisoformat(finished.replace("Z", "+00:00"))
+                    - datetime.fromisoformat(started.replace("Z", "+00:00")))
+            duration_seconds = max(0.0, span.total_seconds())
+        except ValueError:
+            duration_seconds = 0.0
+        try:
+            self._runs.add(RobotRun(
+                id=uuid4().hex, device_id=state_before.device_id, floor_id=state_before.floor_id,
+                started_at=started, finished_at=finished, status=status, scope=state_before.scope,
+                covered_cells=state_before.covered_cells, total_cells=state_before.total_cells,
+                unreachable_cells=state_before.unreachable_cells, cell_cm=state_before.cell_cm,
+                duration_seconds=duration_seconds,
+                message=state_before.message if message is None else message,
+            ))
+        except Exception:
+            # 记录历史失败只影响列表展示，不能让清扫、落库或广播中断。
+            pass
+
+    def _abandon_run(self, state: RobotState, message: str) -> bool:
+        """新指令顶掉了还没扫完的任务（叫停、重新开始、手动回充）：被顶掉的那次按「已停止」记一条，不能凭空消失。"""
+        if state.status in ("cleaning", "paused") or state.resume_path:
+            self._record_run(state, "stopped", message=message)
+            return True
+        return False
 
     def _snapshot_states(self) -> dict[str, RobotState]:
         """数据库里的快照叠加内存缓存；缓存里有正在推进的最新位姿。"""
@@ -256,8 +323,45 @@ class ManageRobots:
         return states
 
     def on_layout_changed(self, floor_id: str) -> None:
-        """布局保存后对未完成的机器人即时重规划：清扫只补剩下的目标格，回充只重算路线。"""
+        """布局保存后：充电座先跟上机器人家具的新位置，再对未完成的机器人即时重规划。"""
+        self._follow_dock(floor_id)
         self._replan_floor(floor_id, "布局已变化")
+
+    def _follow_dock(self, floor_id: str) -> None:
+        """充电座跟着机器人家具走：家具挪到哪里，充电座（和正停在座上的机器人）就跟到哪里。
+
+        正在执行任务的机器人只换充电座、位置不动，紧随其后的重规划会按新座重算路线；
+        停在旧座上的机器人（待机/失联/充电中）连位置一起搬，免得它留在空荡荡的旧座旁。
+        """
+        try:
+            floor = self._floor_dict(floor_id)
+        except RobotError:
+            # 布局保存回调不能因为楼层读不到而阻断正常保存。
+            return
+        positions: dict[str, tuple[float, float]] = {}
+        for item in floor.get("items", []):
+            position = item.get("position") or {}
+            x, y = position.get("x_cm"), position.get("y_cm")
+            if item.get("id") and isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                positions[str(item["id"])] = (float(x), float(y))
+        for state in self._snapshot_states().values():
+            if state.floor_id != floor_id or state.item_id not in positions:
+                continue
+            try:
+                new_x, new_y = positions[state.item_id]
+                old_x, old_y = state.dock_x_cm, state.dock_y_cm
+                if old_x is not None and old_y is not None and math.hypot(new_x - old_x, new_y - old_y) < 1.0:
+                    continue
+                changes: dict[str, float] = {"dock_x_cm": new_x, "dock_y_cm": new_y}
+                if (state.status in ("idle", "unreachable", "charging")
+                        and old_x is not None and old_y is not None
+                        and math.hypot(state.x_cm - old_x, state.y_cm - old_y) < 35.0):
+                    changes["x_cm"] = new_x
+                    changes["y_cm"] = new_y
+                self._publish(state.model_copy(update=changes), persist=True, sync_device=True)
+            except Exception:
+                # 单个机器人跟座失败不能影响其它机器人，更不能阻断布局保存。
+                continue
 
     def on_device_state(self, device: dict) -> None:
         """门的开合变化后重规划同楼层进行中的任务：关着的门按墙体处理，门后区域变为不可达。"""
@@ -284,25 +388,35 @@ class ManageRobots:
                         "message": reason + "，已重新规划回充路径",
                     })
                 else:
+                    # 扫完回座的任务在 _finish_leg 已落记录（_record_run 按 pending_result 跳过）；
+                    # 低电量或手动回充被打断时在这里收尾。
+                    self._record_run(state, "partial", message=self._return_blocked_message(state, closed))
                     updated = self._drop_leg(state, status="unreachable", closed_doors=closed,
                                              message=self._return_blocked_message(state, closed),
                                              pending_status="", pending_result="")
             else:
                 targets = self._remaining_cells(state, grid)
                 if not targets:
-                    updated = self._drop_leg(state, closed_doors=closed,
-                                             message=reason + "，剩余区域已没有可清扫的地面")
-                else:
-                    plan = policy.plan_coverage(grid, (state.x_cm, state.y_cm), targets)
-                    message = self._door_aware_message(plan, closed)
-                    if plan.target_cells:
-                        updated = self._apply_plan(
-                            state, plan, total_cells=state.covered_cells + plan.target_cells,
-                            closed_doors=closed, message=f"{reason}，{message}",
-                        )
+                    # 剩余目标格全没了（比如被新放的家具盖住）：按扫完收尾——记一条历史并回座充电，
+                    # 不能停在「清扫中」却没有路可走。_finish_leg 自己落库、广播并启动回充。
+                    self._finish_leg(state, reason + "，剩余区域已没有可清扫的地面")
+                    settled = self._cache[state.device_id]
+                    if settled.status in ACTIVE:
+                        self._start_task(settled.device_id)
                     else:
-                        updated = self._drop_leg(state, status="unreachable", closed_doors=closed,
-                                                 message=f"{reason}，{message}")
+                        self._stop_task(settled.device_id)
+                    continue
+                plan = policy.plan_coverage(grid, (state.x_cm, state.y_cm), targets)
+                message = self._door_aware_message(plan, closed)
+                if plan.target_cells:
+                    updated = self._apply_plan(
+                        state, plan, total_cells=state.covered_cells + plan.target_cells,
+                        closed_doors=closed, message=f"{reason}，{message}",
+                    )
+                else:
+                    self._record_run(state, "partial", message=f"{reason}，{message}")
+                    updated = self._drop_leg(state, status="unreachable", closed_doors=closed,
+                                             message=f"{reason}，{message}")
             self._publish(updated, persist=True, sync_device=True)
             if updated.status in ("cleaning", "returning") and updated.path:
                 self._start_task(updated.device_id)
@@ -344,6 +458,7 @@ class ManageRobots:
                 }), persist=True, sync_device=True)
                 continue
             if state.status in ("cleaning", "returning") and not state.path:
+                self._record_run(state, "interrupted", message="重启后路径已清空，请重新开始清扫")
                 self._publish(self._drop_leg(state, status="idle", message="重启后路径已清空，请重新开始清扫",
                                              pending_status="", pending_result=""),
                               persist=True, sync_device=True)
@@ -361,6 +476,7 @@ class ManageRobots:
                 del self._cache[device_id]
             elif state.floor_id != active[device_id]:
                 self._stop_task(device_id)
+                self._record_run(state, "interrupted", message="所在楼层已调整，请重新选择楼层清扫")
                 self._publish(self._drop_leg(state, status="idle", message="所在楼层已调整，请重新选择楼层清扫"),
                               persist=True, sync_device=True)
 
@@ -406,7 +522,8 @@ class ManageRobots:
         # 任务收尾即清轨迹：轨迹只属于进行中的任务，扫完回座充满后地图上不再留着线。
         if state.status not in RUNNING and state.trail:
             state = state.model_copy(update={"trail": []})
-        speed = self._step_cm / self._tick_seconds if self._tick_seconds > 0 else 0.0
+        effect = SUCTION_EFFECT.get(state.suction, SUCTION_EFFECT["standard"])
+        speed = self._step_cm * effect["speed"] / self._tick_seconds if self._tick_seconds > 0 else 0.0
         if state.status in ("cleaning", "returning") and speed > 0:
             eta: float | None = policy.path_length_cm(state.x_cm, state.y_cm, state.path) / speed
         elif state.status == "charging":
@@ -467,8 +584,9 @@ class ManageRobots:
 
         轨迹除了按距离采样的 tick 末位置，还记录途中经过的转折点，否则一个 tick 内拐了弯就会连成斜线。
         """
+        effect = SUCTION_EFFECT.get(state.suction, SUCTION_EFFECT["standard"])
         x, y = state.x_cm, state.y_cm
-        budget = self._step_cm
+        budget = self._step_cm * effect["speed"]
         path, marks = state.path, state.marks
         covered = state.covered_cells
         traveled = 0.0
@@ -508,7 +626,7 @@ class ManageRobots:
             "x_cm": x, "y_cm": y, "heading_deg": heading, "path": path, "marks": marks,
             "covered_cells": covered,
             "coverage_percent": round(covered / state.total_cells * 100, 1) if state.total_cells else 0,
-            "battery_percent": max(0.0, state.battery_percent - traveled * BATTERY_PER_CM),
+            "battery_percent": max(0.0, state.battery_percent - traveled * BATTERY_PER_CM * effect["battery"]),
             "trail": trail,
         }), appended
 
@@ -534,6 +652,10 @@ class ManageRobots:
                 "message": f"电量低于 {LOW_BATTERY:.0f}%，自动返回充电座，充满后将继续清扫",
             })
         closed = list(self._closed_doors(floor).values())
+        self._record_run(
+            state, "partial",
+            message=self._dock_blocked_message(closed, prefix=f"电量低于 {LOW_BATTERY:.0f}%，"),
+        )
         return self._drop_leg(
             state, status="unreachable", resume_path=[], resume_marks=[], closed_doors=closed,
             message=self._dock_blocked_message(closed, prefix=f"电量低于 {LOW_BATTERY:.0f}%，"),
@@ -576,8 +698,11 @@ class ManageRobots:
             "resume_path": [], "resume_marks": [], "message": "已回充，从断点继续清扫",
         })
 
-    def _finish_leg(self, state: RobotState) -> bool:
-        """路径走完：回充段转入充电；清扫段扫完先回充电座，充满后才算结束。返回 True 表示任务结束。"""
+    def _finish_leg(self, state: RobotState, reason: str = "") -> bool:
+        """路径走完：回充段转入充电；清扫段扫完先回充电座，充满后才算结束。返回 True 表示任务结束。
+
+        reason 是提前收尾的原因（如布局变化后剩余目标格没了），会写进收尾消息与清扫记录。
+        """
         if state.status == "returning":
             pending = "，充满后将继续清扫" if state.resume_path else ""
             state = self._drop_leg(
@@ -595,6 +720,10 @@ class ManageRobots:
             "pending_status": "unreachable" if blocked else "idle",
             "pending_result": summary if blocked else "清扫完成：" + summary,
         }
+        if reason:
+            outcome["pending_result"] = reason + "；" + outcome["pending_result"]
+        # 任务结果此刻已定：无论回座充电后收尾还是就地收尾，都按这份结果记一条历史。
+        self._record_run(state, "partial" if blocked else "completed", message=outcome["pending_result"])
         # 扫完回座：能回到充电座就先回去再充电，充满后以收尾消息结束（下一次任务从充电座出发）；
         # 回不去（门关着等）就地收尾，消息里保留清扫结果并说明为什么没回去。
         try:
@@ -672,6 +801,7 @@ class ManageRobots:
             state = self._cache.get(device_id)
             if state and self._generation.get(device_id, 0) == generation:
                 try:
+                    self._record_run(state, "interrupted", message=f"清扫中断：{error}")
                     self._publish(self._drop_leg(state, status="idle", message=f"清扫中断：{error}"),
                                   persist=True, sync_device=True)
                 except Exception:

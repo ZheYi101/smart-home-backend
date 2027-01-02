@@ -5,7 +5,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 RobotStatus = Literal["idle", "cleaning", "paused", "returning", "charging", "unreachable"]
-RobotAction = Literal["start", "pause", "resume", "stop", "dock"]
+RobotAction = Literal["start", "pause", "resume", "stop", "dock", "suction"]
+SuctionLevel = Literal["quiet", "standard", "strong"]
+# 吸力档位，按从弱到强排列；standard 是默认档。
+SUCTION_LEVELS: tuple[str, ...] = ("quiet", "standard", "strong")
 DEFAULT_CELL_CM = 25
 
 
@@ -35,14 +38,22 @@ class RobotZone(RobotModel):
 
 
 class RobotScope(RobotModel):
-    """一次清扫的范围：按房间或按区域；两者都为空表示整层。"""
+    """一次清扫的范围：按房间或按区域；两者都为空表示整层。
+
+    zones 是划区的完整形式（一次可以框好几块）；zone 保留给只框一块的旧写法，读取时统一走 boxes。
+    """
 
     room_ids: list[str] = Field(default_factory=list)
     zone: RobotZone | None = None
+    zones: list[RobotZone] = Field(default_factory=list)
+
+    @property
+    def boxes(self) -> list[RobotZone]:
+        return self.zones or ([self.zone] if self.zone is not None else [])
 
     @property
     def is_empty(self) -> bool:
-        return not self.room_ids and self.zone is None
+        return not self.room_ids and not self.boxes
 
 
 class CoveragePlan(RobotModel):
@@ -88,6 +99,8 @@ class RobotState(RobotModel):
     cell_cm: int = DEFAULT_CELL_CM
     started_at: str | None = None
     eta_seconds: float | None = None
+    # 吸力档位：影响行进速度与耗电，随快照持久化；standard 为默认档。
+    suction: SuctionLevel = "standard"
     path: list[GridPoint] = Field(default_factory=list)
     trail: list[TrailPoint] = Field(default_factory=list)
     message: str = ""
@@ -114,6 +127,33 @@ class PlanPreview(RobotModel):
 class RobotCommand(RobotModel):
     action: RobotAction
     scope: RobotScope | None = None
+    # 只对 suction 动作有意义：要切到的档位。
+    suction: SuctionLevel | None = None
+
+
+RobotRunStatus = Literal["completed", "partial", "stopped", "interrupted"]
+
+
+class RobotRun(RobotModel):
+    """一条清扫记录：一次任务从开始到收尾的结果。"""
+
+    id: str
+    device_id: str
+    floor_id: str
+    started_at: str
+    finished_at: str
+    status: RobotRunStatus
+    scope: RobotScope | None = None
+    covered_cells: int = 0
+    total_cells: int = 0
+    unreachable_cells: int = 0
+    cell_cm: int = DEFAULT_CELL_CM
+    duration_seconds: float = 0
+    message: str = ""
+
+
+class RobotRunList(RobotModel):
+    items: list[RobotRun] = Field(default_factory=list)
 
 
 class RobotError(Exception):
